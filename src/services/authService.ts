@@ -47,10 +47,12 @@ export function canAccessRoute(route: RouteId, user: UserAccountProfile | null):
   }
 
   if (ADMIN_ROUTES.includes(route)) {
-    return user.role === 'admin' ? { allowed: true } : { allowed: false, reason: 'forbidden' };
+    return user.role === 'admin' || user.role === 'branch_manager'
+      ? { allowed: true }
+      : { allowed: false, reason: 'forbidden' };
   }
   if (TEACHER_ROUTES.includes(route)) {
-    return user.role === 'teacher' || user.role === 'admin'
+    return user.role === 'teacher' || user.role === 'admin' || user.role === 'branch_manager'
       ? { allowed: true }
       : { allowed: false, reason: 'forbidden' };
   }
@@ -58,7 +60,7 @@ export function canAccessRoute(route: RouteId, user: UserAccountProfile | null):
 }
 
 export function getDefaultRouteForUser(user: UserAccountProfile): RouteId {
-  if (user.role === 'admin') return 'admin';
+  if (user.role === 'admin' || user.role === 'branch_manager') return 'admin';
   if (user.role === 'teacher') return 'teacher';
   if (user.role === 'international_student') return 'international';
   return 'student';

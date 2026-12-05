@@ -61,7 +61,7 @@ export interface PagesEventContext<E = CloudflareEnv> {
   next?: () => Promise<Response>;
 }
 
-export type ServerRole = 'admin' | 'teacher' | 'student' | 'international_student';
+export type ServerRole = 'admin' | 'branch_manager' | 'teacher' | 'student' | 'international_student';
 export type ServerBranchId = 'sobhan' | 'allalpatti' | 'online-global';
 export type ServerBranchScope = 'all' | ServerBranchId | 'none';
 export type AdmissionStatusValue =
@@ -103,6 +103,7 @@ export interface AuthAccountRow {
   last_failed_login_at?: string | null;
   locked_until?: number | null;
   password_updated_at?: string | null;
+  must_change_password?: number;
   created_at: string;
   updated_at: string;
 }

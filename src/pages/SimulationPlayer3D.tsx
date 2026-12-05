@@ -1,26 +1,37 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { useApp } from '../context/AppContext';
 import { IMAGES } from '../data/instituteCatalog';
 import { SafeImage } from '../components/SafeImage';
-import { saveSimulationObservation } from '../services/dbService';
+import { SimulationStage2D, computeLiveMetrics } from '../components/SimulationStage2D';
+import {
+  fetchSimulationDetailApi,
+  fetchSimulationsApi,
+  saveSimulationObservationApi,
+} from '../services/apiService';
+import { saveSimulationObservation as saveFirestoreObservation } from '../services/dbService';
+import { SimulationCatalogItem, SimulationObservationRecord } from '../types';
 
-function buildPresetGroup(preset: string, is3D: boolean): { group: THREE.Group; animate: (t: number) => void } {
+function buildPresetGroup(
+  preset: string,
+  params: Record<string, number>
+): { group: THREE.Group; animate: (t: number) => void } {
   const group = new THREE.Group();
   let animate = (t: number) => {
-    group.rotation.y = t * 0.45;
+    group.rotation.y = t * 0.4;
   };
 
-  if (preset === 'h2o') {
+  if (preset === 'h2o' || preset === 'molecular_polar') {
     const oGeo = new THREE.SphereGeometry(0.68, 36, 28);
     const oMat = new THREE.MeshStandardMaterial({ color: 0xba1a1a, roughness: 0.28, metalness: 0.15 });
     const oxygen = new THREE.Mesh(oGeo, oMat);
     oxygen.position.set(0, 0.25, 0);
     group.add(oxygen);
 
-    const halfAngle = (104.5 / 2) * (Math.PI / 180);
+    const deg = Number.isFinite(params.angle) ? params.angle : 104.5;
+    const halfAngle = (deg / 2) * (Math.PI / 180);
     const bondLen = 1.65;
     const hGeo = new THREE.SphereGeometry(0.36, 32, 24);
     const hMat = new THREE.MeshStandardMaterial({ color: 0x2563eb, roughness: 0.25, metalness: 0.2 });
@@ -43,7 +54,6 @@ function buildPresetGroup(preset: string, is3D: boolean): { group: THREE.Group; 
       group.add(bond);
     });
 
-    // Translucent sp3 lone-pair lobes
     const lobeGeo = new THREE.SphereGeometry(0.32, 20, 16);
     lobeGeo.scale(0.85, 1.45, 0.85);
     const lobeMat = new THREE.MeshStandardMaterial({
@@ -86,23 +96,22 @@ function buildPresetGroup(preset: string, is3D: boolean): { group: THREE.Group; 
       group.add(m);
       return { m, phase };
     });
-    const lElectrons = [0, 1, 2, 3].map((i) => {
+    const valCount = Math.max(1, Math.min(8, Math.round(params.valence || 4)));
+    const lElectrons = Array.from({ length: valCount }, (_, i) => {
       const m = new THREE.Mesh(elecGeo, elecMat);
       group.add(m);
-      return { m, phase: (i * Math.PI) / 2 };
+      return { m, phase: (i * Math.PI * 2) / valCount };
     });
 
     animate = (t: number) => {
-      if (is3D) group.rotation.y = t * 0.22;
+      group.rotation.y = t * 0.22;
       kElectrons.forEach(({ m, phase }) => {
         const a = t * 1.6 + phase;
         m.position.set(Math.cos(a) * 1.1, 0, Math.sin(a) * 1.1);
       });
       lElectrons.forEach(({ m, phase }) => {
         const a = -t * 1.1 + phase;
-        const x = Math.cos(a) * 1.85;
-        const z = Math.sin(a) * 1.85;
-        m.position.set(x, Math.sin(a) * 0.35, z);
+        m.position.set(Math.cos(a) * 1.85, Math.sin(a) * 0.35, Math.sin(a) * 1.85);
       });
     };
   } else if (preset === 'cell') {
@@ -142,19 +151,89 @@ function buildPresetGroup(preset: string, is3D: boolean): { group: THREE.Group; 
       arc.rotation.x = 0.5;
       group.add(arc);
     });
+  } else if (preset === 'lattice_nacl') {
+    const naMat = new THREE.MeshStandardMaterial({ color: 0x7c3aed, roughness: 0.25, metalness: 0.25 });
+    const clMat = new THREE.MeshStandardMaterial({ color: 0x16a34a, roughness: 0.3, metalness: 0.2 });
+    const bondMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.4 });
+    const spacing = Number.isFinite(params.spacing) ? Math.max(0.75, Math.min(1.4, params.spacing / 2.8)) : 1.0;
+
+    for (let x = -1; x <= 1; x++) {
+      for (let y = -1; y <= 1; y++) {
+        for (let z = -1; z <= 1; z++) {
+          const isCl = (Math.abs(x + y + z) % 2) === 0;
+          const ion = new THREE.Mesh(
+            new THREE.SphereGeometry(isCl ? 0.26 : 0.18, 22, 18),
+            isCl ? clMat : naMat
+          );
+          ion.position.set(x * spacing, y * spacing, z * spacing);
+          group.add(ion);
+        }
+      }
+    }
+    const frame = new THREE.Mesh(
+      new THREE.BoxGeometry(spacing * 2, spacing * 2, spacing * 2),
+      new THREE.MeshStandardMaterial({ color: 0x60a5fa, wireframe: true, transparent: true, opacity: 0.45 })
+    );
+    group.add(frame);
+    void bondMat;
+  } else if (preset === 'dna_helix') {
+    const turns = Number.isFinite(params.basePairs) ? Math.max(8, Math.min(18, Math.round(params.basePairs))) : 12;
+    const strandA = new THREE.MeshStandardMaterial({ color: 0x2563eb, roughness: 0.3 });
+    const strandB = new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.3 });
+    const rungMat = new THREE.MeshStandardMaterial({ color: 0x34d399, roughness: 0.35 });
+    const cylGeo = new THREE.CylinderGeometry(0.05, 0.05, 1.9, 10);
+    const nucGeo = new THREE.SphereGeometry(0.16, 18, 14);
+
+    for (let i = 0; i < turns; i++) {
+      const y = (i - (turns - 1) / 2) * 0.28;
+      const theta = i * 0.58;
+      const ax = Math.cos(theta) * 0.95;
+      const az = Math.sin(theta) * 0.95;
+
+      const nodeA = new THREE.Mesh(nucGeo, strandA);
+      nodeA.position.set(ax, y, az);
+      group.add(nodeA);
+
+      const nodeB = new THREE.Mesh(nucGeo, strandB);
+      nodeB.position.set(-ax, y, -az);
+      group.add(nodeB);
+
+      const rung = new THREE.Mesh(cylGeo, rungMat);
+      rung.position.set(0, y, 0);
+      rung.rotation.z = Math.PI / 2;
+      rung.rotation.y = -theta;
+      group.add(rung);
+    }
+  } else if (preset === 'solid_3d') {
+    const r = Number.isFinite(params.radius) ? Math.max(0.5, Math.min(2.0, params.radius / 3.5)) : 1.1;
+    const h = Number.isFinite(params.height) ? Math.max(0.8, Math.min(2.8, params.height / 4)) : 1.9;
+    const matShell = new THREE.MeshStandardMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.42,
+      roughness: 0.2,
+      metalness: 0.15,
+    });
+    const wireMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, wireframe: true });
+    const coneGeo = new THREE.ConeGeometry(r, h, 32);
+    group.add(new THREE.Mesh(coneGeo, matShell));
+    group.add(new THREE.Mesh(coneGeo, wireMat));
   } else {
     // Solenoid magnetic field
     const copperMat = new THREE.MeshStandardMaterial({ color: 0xd97706, roughness: 0.25, metalness: 0.82 });
-    for (let i = -4; i <= 4; i++) {
+    const count = Number.isFinite(params.turns) ? Math.max(5, Math.min(13, Math.round(params.turns / 80))) : 9;
+    const half = Math.floor(count / 2);
+    for (let i = -half; i <= half; i++) {
       const coil = new THREE.Mesh(new THREE.TorusGeometry(0.85, 0.06, 14, 48), copperMat);
-      coil.position.x = i * 0.32;
+      coil.position.x = i * 0.28;
       coil.rotation.y = Math.PI / 2;
       group.add(coil);
     }
+    const fluxIntensity = Number.isFinite(params.current) ? Math.min(1, params.current / 8) : 0.5;
     const fluxMat = new THREE.MeshStandardMaterial({
       color: 0x60a5fa,
       emissive: 0x1d4ed8,
-      emissiveIntensity: 0.4,
+      emissiveIntensity: 0.25 + fluxIntensity * 0.55,
       roughness: 0.2,
     });
     [-0.4, 0, 0.4].forEach((yOff) => {
@@ -169,26 +248,30 @@ function buildPresetGroup(preset: string, is3D: boolean): { group: THREE.Group; 
 }
 
 export const SimulationPlayer3D: React.FC = () => {
-  const { navigate, currentUser, simulations, activeSimId, launchSimulation, showToast } = useApp();
-  const sim = simulations.find((s) => s.id === activeSimId) || simulations[4];
+  const { navigate, currentUser, firebaseUser, simulations, activeSimId, launchSimulation, showToast } = useApp();
+
+  const [catalogList, setCatalogList] = useState<SimulationCatalogItem[]>(simulations);
+  const [detailedSim, setDetailedSim] = useState<SimulationCatalogItem | null>(null);
+  const [observationsList, setObservationsList] = useState<SimulationObservationRecord[]>([]);
+
+  const fallbackSim =
+    catalogList.find((s) => s.simulationId === activeSimId || s.id === activeSimId) || catalogList[0];
+  const sim = detailedSim || fallbackSim;
 
   const [playing, setPlaying] = useState(true);
-  const [is3D, setIs3D] = useState(true);
+  const [is3D, setIs3D] = useState(sim?.mode === '3D');
   const [webglFallback, setWebglFallback] = useState(false);
   const [labelsOn, setLabelsOn] = useState(true);
   const [rotationDeg, setRotationDeg] = useState(25);
   const [zoomScale, setZoomScale] = useState(1.0);
+  const [panOffset, setPanOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [step, setStep] = useState(1);
   const [speed, setSpeed] = useState<'0.5x' | '1.0x' | '2.0x'>('1.0x');
-  const [modeRole, setModeRole] = useState<'Student' | 'Teacher'>('Student');
+  const [params, setParams] = useState<Record<string, number>>({});
   const [obsNote, setObsNote] = useState('');
   const [savingObs, setSavingObs] = useState(false);
-  const [savedNotes, setSavedNotes] = useState<string[]>([
-    'Observed lone-pair repulsion compressing H–O–H bond angle to 104.5°.',
-  ]);
 
   const threeContainerRef = useRef<HTMLDivElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const animAngleRef = useRef(0);
   const playingRef = useRef(playing);
   const speedRef = useRef(speed);
@@ -208,9 +291,68 @@ export const SimulationPlayer3D: React.FC = () => {
     zoomRef.current = zoomScale;
   }, [zoomScale]);
 
-  // Genuine Three.js WebGL PBR Renderer when is3D === true
+  // Fetch full 56 catalog & selected simulation details + observations from backend
   useEffect(() => {
-    if (!is3D || webglFallback) return;
+    if (!currentUser) {
+      setCatalogList(simulations);
+      return;
+    }
+    let mounted = true;
+    void fetchSimulationsApi()
+      .then((res) => {
+        if (mounted && res.simulations.length) setCatalogList(res.simulations);
+      })
+      .catch(() => {});
+
+    void fetchSimulationDetailApi(activeSimId)
+      .then((res) => {
+        if (!mounted) return;
+        setDetailedSim(res.simulation);
+        setObservationsList(res.observations || []);
+      })
+      .catch(() => {
+        if (mounted) {
+          setDetailedSim(null);
+          setObservationsList([]);
+        }
+      });
+
+    return () => {
+      mounted = false;
+    };
+  }, [activeSimId, currentUser, simulations]);
+
+  // Reset controls & mode when simulation changes
+  useEffect(() => {
+    if (!sim) return;
+    setIs3D(sim.mode === '3D');
+    setWebglFallback(false);
+    setStep(1);
+    setZoomScale(1.0);
+    setPanOffset({ x: 0, y: 0 });
+    const defaults: Record<string, number> = {};
+    (sim.controls || []).forEach((c) => {
+      defaults[c.key] = c.defaultValue;
+    });
+    setParams(defaults);
+  }, [sim?.simulationId, sim?.id]);
+
+  const rendererKey = sim?.rendererKey || sim?.simPreset || 'h2o';
+  const liveMetrics = useMemo(() => computeLiveMetrics(rendererKey, params), [rendererKey, params]);
+  const instructionSteps =
+    sim?.instructions && sim.instructions.length > 0
+      ? sim.instructions
+      : [
+          'Inspect geometry or schematic labels using interactive pan/orbit and zoom.',
+          'Vary parameter sliders above to observe how governing metrics respond.',
+          'Record your quantitative conclusion into the Lab Observation Notebook.',
+        ];
+
+  const isThreeMode = is3D && !webglFallback;
+
+  // Genuine Three.js WebGL PBR Renderer when isThreeMode === true
+  useEffect(() => {
+    if (!isThreeMode) return;
     const container = threeContainerRef.current;
     if (!container) return;
 
@@ -246,7 +388,7 @@ export const SimulationPlayer3D: React.FC = () => {
     scene.environment = envTexture;
 
     const camera = new THREE.PerspectiveCamera(42, width / height, 0.1, 100);
-    camera.position.set(0, 1.2, 5.0);
+    camera.position.set(0, 1.2, 5.2);
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
@@ -261,7 +403,7 @@ export const SimulationPlayer3D: React.FC = () => {
     grid.position.y = -2.0;
     scene.add(grid);
 
-    const { group, animate } = buildPresetGroup(sim.simPreset, true);
+    const { group, animate } = buildPresetGroup(rendererKey, params);
     scene.add(group);
 
     const observer = new ResizeObserver((entries) => {
@@ -303,160 +445,77 @@ export const SimulationPlayer3D: React.FC = () => {
         container.removeChild(renderer.domElement);
       }
     };
-  }, [is3D, webglFallback, sim.simPreset]);
+  }, [isThreeMode, rendererKey, params]);
 
-  // 2D Interactive HTML5 Canvas Fallback / Diagram Renderer
-  useEffect(() => {
-    if (is3D && !webglFallback) return;
-    let rafId = 0;
-    const speedMult = speed === '0.5x' ? 0.5 : speed === '2.0x' ? 2.0 : 1.0;
-
-    const render = () => {
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-
-      if (playing) {
-        animAngleRef.current += 0.015 * speedMult;
-      }
-
-      const w = canvas.width;
-      const h = canvas.height;
-      ctx.clearRect(0, 0, w, h);
-
-      ctx.fillStyle = '#070C17';
-      ctx.fillRect(0, 0, w, h);
-      ctx.strokeStyle = 'rgba(176, 200, 241, 0.08)';
-      ctx.lineWidth = 1;
-      for (let x = 0; x < w; x += 32) {
-        ctx.beginPath();
-        ctx.moveTo(x, 0);
-        ctx.lineTo(x, h);
-        ctx.stroke();
-      }
-      for (let y = 0; y < h; y += 32) {
-        ctx.beginPath();
-        ctx.moveTo(0, y);
-        ctx.lineTo(w, y);
-        ctx.stroke();
-      }
-
-      ctx.save();
-      ctx.translate(w / 2, h / 2);
-      ctx.scale(zoomScale, zoomScale);
-      const totalRot = (rotationDeg * Math.PI) / 180;
-
-      if (sim.simPreset === 'h2o') {
-        const bondLen = 110;
-        const halfAngle = (104.5 / 2) * (Math.PI / 180);
-        const h1x = Math.sin(halfAngle) * bondLen * Math.cos(totalRot * 0.4);
-        const h1y = Math.cos(halfAngle) * bondLen;
-        const h2x = -Math.sin(halfAngle) * bondLen * Math.cos(totalRot * 0.4);
-        const h2y = Math.cos(halfAngle) * bondLen;
-        ctx.strokeStyle = '#93C5FD';
-        ctx.lineWidth = 8;
-        ctx.beginPath();
-        ctx.moveTo(0, -25);
-        ctx.lineTo(h1x, h1y - 25);
-        ctx.moveTo(0, -25);
-        ctx.lineTo(h2x, h2y - 25);
-        ctx.stroke();
-
-        ctx.fillStyle = '#BA1A1A';
-        ctx.beginPath();
-        ctx.arc(0, -25, 42, 0, Math.PI * 2);
-        ctx.fill();
-
-        [
-          { x: h1x, y: h1y - 25, lbl: 'H⁺' },
-          { x: h2x, y: h2y - 25, lbl: 'H⁺' },
-        ].forEach((at) => {
-          ctx.fillStyle = '#1D4ED8';
-          ctx.beginPath();
-          ctx.arc(at.x, at.y, 24, 0, Math.PI * 2);
-          ctx.fill();
-          if (labelsOn) {
-            ctx.fillStyle = '#FFFFFF';
-            ctx.font = 'bold 12px Instrument Sans, sans-serif';
-            ctx.textAlign = 'center';
-            ctx.fillText(at.lbl, at.x, at.y + 4);
-          }
-        });
-        if (labelsOn) {
-          ctx.fillStyle = '#FFFFFF';
-          ctx.font = 'bold 14px Instrument Sans, sans-serif';
-          ctx.textAlign = 'center';
-          ctx.fillText('Oxygen (δ−)', 0, -20);
-        }
-      } else if (sim.simPreset === 'carbon') {
-        [58, 108].forEach((r) => {
-          ctx.strokeStyle = 'rgba(176,200,241,0.45)';
-          ctx.lineWidth = 2;
-          ctx.beginPath();
-          ctx.arc(0, 0, r, 0, Math.PI * 2);
-          ctx.stroke();
-        });
-        ctx.fillStyle = '#BA1A1A';
-        ctx.beginPath();
-        ctx.arc(0, 0, 22, 0, Math.PI * 2);
-        ctx.fill();
-      } else if (sim.simPreset === 'cell') {
-        ctx.fillStyle = '#183152';
-        ctx.strokeStyle = '#B0C8F1';
-        ctx.lineWidth = 3;
-        ctx.beginPath();
-        ctx.ellipse(0, 0, 150, 92, 0, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-        ctx.fillStyle = '#5A00C6';
-        ctx.beginPath();
-        ctx.arc(-40, -10, 36, 0, Math.PI * 2);
-        ctx.fill();
-      } else {
-        ctx.strokeStyle = '#60A5FA';
-        ctx.lineWidth = 2;
-        for (let offset = -55; offset <= 55; offset += 27) {
-          ctx.beginPath();
-          ctx.moveTo(-165, offset);
-          ctx.lineTo(165, offset);
-          ctx.stroke();
-        }
-        for (let i = -4; i <= 4; i++) {
-          ctx.strokeStyle = '#F59E0B';
-          ctx.lineWidth = 4;
-          ctx.beginPath();
-          ctx.ellipse(i * 26, 0, 14, 52, 0, 0, Math.PI * 2);
-          ctx.stroke();
-        }
-      }
-
-      ctx.restore();
-      rafId = window.requestAnimationFrame(render);
-    };
-    rafId = window.requestAnimationFrame(render);
-    return () => window.cancelAnimationFrame(rafId);
-  }, [playing, is3D, webglFallback, labelsOn, rotationDeg, zoomScale, speed, sim.simPreset]);
+  const handleReset = () => {
+    setRotationDeg(25);
+    setZoomScale(1.0);
+    setPanOffset({ x: 0, y: 0 });
+    setStep(1);
+    const defaults: Record<string, number> = {};
+    (sim?.controls || []).forEach((c) => {
+      defaults[c.key] = c.defaultValue;
+    });
+    setParams(defaults);
+  };
 
   const handleSaveObservation = async () => {
-    if (!obsNote.trim()) return;
+    if (!obsNote.trim() || !sim) return;
     const text = obsNote.trim();
+    const targetSimId = sim.simulationId || sim.id;
     setObsNote('');
-    setSavedNotes((prev) => [text, ...prev]);
+
     if (currentUser) {
       setSavingObs(true);
       try {
-        await saveSimulationObservation(sim.id, currentUser.uid, text);
-        showToast('Lab observation saved to Firestore notebook.');
+        const saved = await saveSimulationObservationApi({
+          simulationId: targetSimId,
+          observationText: text,
+          parameters: params,
+        });
+        setObservationsList((prev) => [saved.observation, ...prev]);
+        if (firebaseUser) {
+          void saveFirestoreObservation(targetSimId, currentUser.uid, text).catch(() => {});
+        }
+        showToast('Lab observation saved to your database notebook.');
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Unable to save observation.');
       } finally {
         setSavingObs(false);
       }
     } else {
+      setObservationsList((prev) => [
+        {
+          obsId: `local-${Date.now()}`,
+          simulationId: targetSimId,
+          userUid: 'guest',
+          userName: 'Local Preview',
+          parameters: params,
+          observationText: text,
+          createdAt: new Date().toISOString(),
+        },
+        ...prev,
+      ]);
       showToast('Observation logged locally.');
     }
   };
+
+  if (!sim) {
+    return (
+      <div className="min-h-screen bg-dark-background text-white flex flex-col items-center justify-center gap-4 p-6">
+        <p className="text-sm">No simulation module selected.</p>
+        <button
+          type="button"
+          onClick={() => navigate('science-lab')}
+          className="px-4 py-2 rounded-lg bg-light-secondary text-white text-xs font-semibold cursor-pointer"
+        >
+          Back to Lab Catalog
+        </button>
+      </div>
+    );
+  }
+
+  const speedMult = speed === '0.5x' ? 0.5 : speed === '2.0x' ? 2.0 : 1.0;
 
   return (
     <div className="min-h-screen bg-dark-background text-dark-on-background flex flex-col">
@@ -471,94 +530,145 @@ export const SimulationPlayer3D: React.FC = () => {
           <div>
             <h1 className="font-display text-sm sm:text-base leading-tight">{sim.title}</h1>
             <p className="text-[11px] text-light-primary-container/80">
-              {sim.subject} • {sim.classRange} •{' '}
-              {is3D && !webglFallback ? 'Three.js WebGL 3D (Orbit Drag Enabled)' : '2D Diagram Mode'}
+              {sim.subject} · {sim.classRange} ·{' '}
+              {isThreeMode ? '3D WebGL Orbit Stage' : '2D Interactive Canvas (Drag to Pan)'}
             </p>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <select
-            value={sim.id}
+            value={sim.simulationId || sim.id}
             onChange={(e) => launchSimulation(e.target.value)}
-            className="h-8 px-2.5 rounded bg-light-on-primary/15 text-xs font-semibold text-white border border-white/20"
+            aria-label="Switch simulation module"
+            className="h-8 px-2.5 rounded bg-light-on-primary/15 text-xs font-semibold text-white border border-white/20 max-w-xs"
           >
-            {simulations
+            {catalogList
               .filter((s) => s.enabled)
               .map((s) => (
-                <option key={s.id} value={s.id} className="text-light-primary">
-                  {s.subject}: {s.title}
+                <option key={s.simulationId || s.id} value={s.simulationId || s.id} className="text-light-primary">
+                  [{s.subject}] {s.title}
                 </option>
               ))}
           </select>
           <button
             type="button"
-            onClick={() => setModeRole((r) => (r === 'Student' ? 'Teacher' : 'Student'))}
-            className="px-3 py-1 rounded bg-light-secondary text-xs font-semibold cursor-pointer"
-          >
-            {modeRole} Mode
-          </button>
-          <button
-            type="button"
             onClick={() => navigate('science-lab')}
-            className="px-3 py-1 rounded bg-light-on-primary/15 text-xs font-semibold cursor-pointer"
+            className="px-3 py-1.5 rounded bg-light-secondary text-white text-xs font-semibold cursor-pointer"
           >
-            ← Lab Catalog
+            ← 56-Lab Catalog
           </button>
         </div>
       </header>
 
       <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-3 p-3">
-        <aside className="lg:col-span-3 bg-dark-surface-container rounded-xl p-4 space-y-4">
+        {/* Left Controls & Instructions */}
+        <aside className="lg:col-span-3 bg-dark-surface-container rounded-xl p-4 space-y-4 overflow-y-auto">
           <div>
             <span className="font-label text-[11px] uppercase tracking-wider text-dark-primary font-semibold">
-              Experiment Brief • Step {step} of 3
+              Guided Procedure · Step {step} of {instructionSteps.length}
             </span>
             <h2 className="font-title text-sm font-bold text-white mt-1">{sim.title}</h2>
-            <p className="text-xs text-dark-on-background/80 mt-1">{sim.description}</p>
+            <p className="text-xs text-dark-on-background/80 mt-1 leading-relaxed">{sim.description}</p>
           </div>
 
           <div className="p-3 rounded-lg bg-dark-surface-container-high space-y-2 text-xs">
-            <p className="font-bold text-dark-primary">Guided Procedure</p>
-            <p className={step === 1 ? 'text-white font-semibold' : 'opacity-65'}>
-              1. Drag inside the 3D WebGL viewport to inspect structure &amp; labels.
-            </p>
-            <p className={step === 2 ? 'text-white font-semibold' : 'opacity-65'}>
-              2. Rotate axis slider &amp; zoom in to examine core interactions.
-            </p>
-            <p className={step === 3 ? 'text-white font-semibold' : 'opacity-65'}>
-              3. Record quantitative formula observation into Firestore notebook.
-            </p>
+            <p className="font-bold text-dark-primary">Lab Steps</p>
+            {instructionSteps.map((txt, idx) => (
+              <p
+                key={idx}
+                onClick={() => setStep(idx + 1)}
+                className={`cursor-pointer leading-relaxed ${
+                  step === idx + 1 ? 'text-white font-semibold' : 'opacity-65 hover:opacity-90'
+                }`}
+              >
+                {idx + 1}. {txt}
+              </p>
+            ))}
           </div>
 
-          <div className="p-3 rounded-lg bg-dark-surface-container-high space-y-2 text-xs">
-            <label className="block font-semibold text-dark-primary">Manual Rotation: {rotationDeg}°</label>
-            <input
-              type="range"
-              min={-180}
-              max={180}
-              value={rotationDeg}
-              onChange={(e) => setRotationDeg(Number(e.target.value))}
-              className="w-full"
-            />
-            <label className="block font-semibold text-dark-primary pt-1">
-              Zoom Scale: {zoomScale.toFixed(1)}x
-            </label>
-            <input
-              type="range"
-              min={0.6}
-              max={1.6}
-              step={0.1}
-              value={zoomScale}
-              onChange={(e) => setZoomScale(Number(e.target.value))}
-              className="w-full"
-            />
+          {/* Parametric Experiment Sliders */}
+          <div className="p-3 rounded-lg bg-dark-surface-container-high space-y-3 text-xs">
+            <p className="font-bold text-dark-primary">Interactive Parameters</p>
+            {(sim.controls || []).map((ctrl) => {
+              const currentVal = params[ctrl.key] ?? ctrl.defaultValue;
+              return (
+                <div key={ctrl.key} className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <label htmlFor={`ctrl-${ctrl.key}`} className="font-semibold text-white">
+                      {ctrl.label}
+                    </label>
+                    <span className="font-mono text-dark-primary font-bold">
+                      {currentVal} {ctrl.unit}
+                    </span>
+                  </div>
+                  <input
+                    id={`ctrl-${ctrl.key}`}
+                    type="range"
+                    min={ctrl.min}
+                    max={ctrl.max}
+                    step={ctrl.step}
+                    value={currentVal}
+                    onChange={(e) => setParams((prev) => ({ ...prev, [ctrl.key]: Number(e.target.value) }))}
+                    className="w-full accent-amber-500"
+                  />
+                  <div className="flex justify-between text-[10px] opacity-55 font-mono">
+                    <span>
+                      {ctrl.min} {ctrl.unit}
+                    </span>
+                    <span>
+                      {ctrl.max} {ctrl.unit}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+
+            {isThreeMode && (
+              <div className="pt-2 border-t border-white/10 space-y-1">
+                <div className="flex items-center justify-between text-[11px]">
+                  <label htmlFor="ctrl-rot" className="font-semibold text-white">
+                    3D Axis Rotation
+                  </label>
+                  <span className="font-mono text-dark-primary font-bold">{rotationDeg}°</span>
+                </div>
+                <input
+                  id="ctrl-rot"
+                  type="range"
+                  min={-180}
+                  max={180}
+                  value={rotationDeg}
+                  onChange={(e) => setRotationDeg(Number(e.target.value))}
+                  className="w-full accent-amber-500"
+                />
+              </div>
+            )}
+
+            <div className="pt-2 border-t border-white/10 space-y-1">
+              <div className="flex items-center justify-between text-[11px]">
+                <label htmlFor="ctrl-zoom" className="font-semibold text-white">
+                  Viewport Zoom
+                </label>
+                <span className="font-mono text-dark-primary font-bold">{zoomScale.toFixed(1)}x</span>
+              </div>
+              <input
+                id="ctrl-zoom"
+                type="range"
+                min={0.6}
+                max={1.8}
+                step={0.1}
+                value={zoomScale}
+                onChange={(e) => setZoomScale(Number(e.target.value))}
+                className="w-full accent-amber-500"
+              />
+            </div>
           </div>
         </aside>
 
+        {/* Center Viewport */}
         <section className="lg:col-span-6 bg-dark-surface-container rounded-xl p-3 flex flex-col gap-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex gap-1.5">
+            <div className="flex flex-wrap gap-1.5">
               <button
                 type="button"
                 onClick={() => setPlaying((p) => !p)}
@@ -568,14 +678,26 @@ export const SimulationPlayer3D: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setRotationDeg(25);
-                  setZoomScale(1.0);
-                  setStep(1);
-                }}
+                onClick={handleReset}
                 className="px-3 py-1.5 rounded-lg bg-dark-surface-container-high text-xs font-semibold cursor-pointer"
               >
                 Reset
+              </button>
+              <button
+                type="button"
+                onClick={() => setZoomScale((z) => Math.max(0.6, Number((z - 0.1).toFixed(1))))}
+                className="px-2.5 py-1.5 rounded-lg bg-dark-surface-container-high text-xs font-mono cursor-pointer"
+                aria-label="Zoom out"
+              >
+                −
+              </button>
+              <button
+                type="button"
+                onClick={() => setZoomScale((z) => Math.min(1.8, Number((z + 0.1).toFixed(1))))}
+                className="px-2.5 py-1.5 rounded-lg bg-dark-surface-container-high text-xs font-mono cursor-pointer"
+                aria-label="Zoom in"
+              >
+                +
               </button>
               <button
                 type="button"
@@ -585,7 +707,7 @@ export const SimulationPlayer3D: React.FC = () => {
                 }}
                 className="px-3 py-1.5 rounded-lg bg-dark-surface-container-high text-xs font-semibold cursor-pointer"
               >
-                {is3D && !webglFallback ? 'Switch to 2D View' : 'Switch to 3D WebGL'}
+                {isThreeMode ? 'Switch to 2D Canvas' : 'Switch to 3D Stage'}
               </button>
             </div>
             <button
@@ -599,11 +721,20 @@ export const SimulationPlayer3D: React.FC = () => {
             </button>
           </div>
 
-          <div className="relative flex-1 min-h-[380px] rounded-xl border border-dark-outline-variant/60 bg-dark-surface-container-lowest overflow-hidden">
-            {is3D && !webglFallback ? (
-              <div ref={threeContainerRef} className="w-full h-full min-h-[380px]" />
+          <div className="relative flex-1 min-h-[400px] rounded-xl border border-dark-outline-variant/60 bg-dark-surface-container-lowest overflow-hidden">
+            {isThreeMode ? (
+              <div ref={threeContainerRef} className="w-full h-full min-h-[400px]" />
             ) : (
-              <canvas ref={canvasRef} width={720} height={420} className="w-full h-full" />
+              <SimulationStage2D
+                sim={sim}
+                params={params}
+                playing={playing}
+                speedMult={speedMult}
+                zoomScale={zoomScale}
+                panOffset={panOffset}
+                labelsOn={labelsOn}
+                onPanChange={setPanOffset}
+              />
             )}
             {labelsOn && (
               <div className="pointer-events-none absolute top-3 left-3 px-2.5 py-1 rounded bg-black/65 text-[11px] font-mono text-dark-primary">
@@ -613,40 +744,69 @@ export const SimulationPlayer3D: React.FC = () => {
           </div>
         </section>
 
-        <aside className="lg:col-span-3 bg-dark-surface-container rounded-xl p-4 flex flex-col justify-between gap-4">
+        {/* Right Analysis & Observation Notebook */}
+        <aside className="lg:col-span-3 bg-dark-surface-container rounded-xl p-4 flex flex-col justify-between gap-4 overflow-y-auto">
           <div className="space-y-3">
-            <h3 className="font-title text-sm font-bold text-white">Scientific Analysis</h3>
-            <div className="p-3 rounded-lg bg-dark-surface-container-high space-y-1">
-              <p className="text-[11px] text-dark-primary">Key Governing Equation</p>
-              <p className="font-mono text-sm font-bold text-white">{sim.formula}</p>
+            <h3 className="font-title text-sm font-bold text-white">Live Scientific Readout</h3>
+
+            <div className="p-3 rounded-lg bg-dark-surface-container-high space-y-2">
+              <div>
+                <p className="text-[11px] text-dark-primary">Governing Equation</p>
+                <p className="font-mono text-sm font-bold text-white">{sim.formula}</p>
+              </div>
+              {liveMetrics.length > 0 && (
+                <div className="pt-2 border-t border-white/10 space-y-1">
+                  {liveMetrics.map((m) => (
+                    <div key={m.label} className="flex items-center justify-between text-xs">
+                      <span className="text-dark-on-background/75">{m.label}</span>
+                      <span className="font-mono font-bold text-emerald-400">{m.value}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
+
+            {sim.conclusion && (
+              <div className="p-3 rounded-lg bg-dark-surface-container-high/70 border border-white/10 space-y-1">
+                <p className="text-[11px] font-semibold text-dark-primary">Expected Scientific Conclusion</p>
+                <p className="text-xs text-dark-on-background/85 leading-relaxed">{sim.conclusion}</p>
+              </div>
+            )}
+
             <div className="space-y-2">
-              <p className="text-xs font-semibold text-dark-primary">Live Observations ({savedNotes.length})</p>
-              <div className="space-y-1.5 max-h-40 overflow-y-auto text-xs">
-                {savedNotes.map((n, i) => (
-                  <div key={i} className="p-2 rounded bg-dark-surface-container-high text-dark-on-surface">
-                    {n}
-                  </div>
-                ))}
+              <p className="text-xs font-semibold text-dark-primary">
+                Saved Observations ({observationsList.length})
+              </p>
+              <div className="space-y-1.5 max-h-44 overflow-y-auto text-xs">
+                {observationsList.length === 0 ? (
+                  <p className="text-[11px] opacity-65">No saved observations yet for this module.</p>
+                ) : (
+                  observationsList.map((n) => (
+                    <div key={n.obsId} className="p-2 rounded bg-dark-surface-container-high text-dark-on-surface space-y-0.5">
+                      <p>{n.observationText}</p>
+                      <p className="text-[10px] opacity-60 font-mono">{n.userName}</p>
+                    </div>
+                  ))
+                )}
               </div>
             </div>
           </div>
 
-          <div className="space-y-2">
-            <input
-              type="text"
+          <div className="space-y-2 pt-2 border-t border-white/10">
+            <textarea
+              rows={2}
               value={obsNote}
               onChange={(e) => setObsNote(e.target.value)}
-              placeholder="Record lab observation..."
-              className="w-full h-9 px-2.5 rounded-lg bg-dark-surface-container-lowest border border-dark-outline-variant text-xs text-white"
+              placeholder="Record measured result & conclusion..."
+              className="w-full p-2 rounded-lg bg-dark-surface-container-lowest border border-dark-outline-variant text-xs text-white resize-none"
             />
             <button
               type="button"
-              disabled={savingObs}
+              disabled={savingObs || !obsNote.trim()}
               onClick={() => void handleSaveObservation()}
               className="w-full py-2 rounded-lg bg-light-secondary text-white text-xs font-semibold disabled:opacity-60 cursor-pointer"
             >
-              {savingObs ? 'Saving to Firestore...' : 'Save Lab Observation'}
+              {savingObs ? 'Saving Observation...' : 'Save Lab Observation'}
             </button>
           </div>
         </aside>
@@ -661,10 +821,12 @@ export const SimulationPlayer3D: React.FC = () => {
           >
             ← Prev Step
           </button>
-          <span className="font-mono px-2">Step {step} of 3</span>
+          <span className="font-mono px-2">
+            Step {step} of {instructionSteps.length}
+          </span>
           <button
             type="button"
-            onClick={() => setStep((s) => Math.min(3, s + 1))}
+            onClick={() => setStep((s) => Math.min(instructionSteps.length, s + 1))}
             className="px-3 py-1 rounded bg-light-secondary text-white font-semibold cursor-pointer"
           >
             Next Step →

@@ -15,7 +15,7 @@ export type RouteId =
   | 'science-lab'
   | 'sim-player';
 
-export type UserRole = 'admin' | 'teacher' | 'student' | 'international_student';
+export type UserRole = 'admin' | 'branch_manager' | 'teacher' | 'student' | 'international_student';
 export type CurriculumType = 'cbse' | 'icse' | 'igcse' | 'a_level';
 export type BranchId = 'sobhan' | 'allalpatti' | 'online-global';
 export type AccountStatus = 'active' | 'suspended';
@@ -45,9 +45,13 @@ export interface UserAccountProfile {
   batchId?: string;
   classId?: string;
   subject?: string;
+  subjects?: string[];
   academicSession?: string;
   learningMode?: string;
   guardianName?: string;
+  district?: string;
+  state?: string;
+  city?: string;
   country?: string;
   registrationMethod?: string;
   admissionStatus?: AdmissionStatus;
@@ -56,6 +60,7 @@ export interface UserAccountProfile {
   timezone: TimezoneCode | 'IST';
   authSource?: 'firebase' | 'eri_session';
   permissions?: string[];
+  mustChangePassword?: boolean;
 }
 
 export type FeatureKey = 'notes' | 'tests' | 'live' | 'labs' | 'videos' | 'recordings';
@@ -88,6 +93,16 @@ export interface StudentRecord {
   accountStatus?: AccountStatus;
   academicSession?: string;
   subject?: string;
+  board?: string;
+  district?: string;
+  state?: string;
+  city?: string;
+  country?: string;
+  subjects?: string[];
+  feePlanId?: string | null;
+  discountAmount?: number;
+  discountReason?: string | null;
+  archived?: boolean;
   email?: string;
   registrationMethod?: string;
   phoneVerified?: boolean;
@@ -103,6 +118,63 @@ export interface StudentRecord {
   lastPaidDate?: string;
   receiptNo?: string;
   avatar?: string;
+}
+
+export type EnquiryCrmStatus =
+  | 'New'
+  | 'New Enquiry'
+  | 'Contacted'
+  | 'Follow-up'
+  | 'Admission confirmed'
+  | 'Not interested'
+  | 'Rejected';
+
+export interface EnquiryRecordItem {
+  enquiryId: string;
+  studentName: string;
+  guardianName?: string | null;
+  phone: string;
+  countryCode: string;
+  email?: string | null;
+  program: string;
+  board?: string | null;
+  district?: string | null;
+  state?: string | null;
+  city?: string | null;
+  country?: string | null;
+  subjects: string[];
+  message?: string | null;
+  branchName: string;
+  branchId: BranchId;
+  studyMode: string;
+  admissionStatus: string;
+  followUpDate?: string | null;
+  followUpNotes?: string | null;
+  assignedToUid?: string | null;
+  convertedStudentId?: string | null;
+  duplicateDetected: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SubmitPublicEnquiryPayload {
+  studentName: string;
+  guardianName?: string;
+  phone: string;
+  countryCode?: string;
+  email?: string;
+  program: string;
+  board?: string;
+  otherBoard?: string;
+  district?: string;
+  state?: string;
+  city?: string;
+  country?: string;
+  subjects?: string[];
+  message?: string;
+  branchName: string;
+  studyMode: 'Offline Classroom' | 'Online / International';
+  idempotencyKey?: string;
 }
 
 export interface AnnouncementItem {
@@ -132,20 +204,58 @@ export interface ScheduledCampaign {
   status: 'Scheduled' | 'Queued' | 'Sent';
 }
 
+export interface SimulationControlDef {
+  key: string;
+  label: string;
+  unit: string;
+  min: number;
+  max: number;
+  step: number;
+  defaultValue: number;
+}
+
 export interface SimulationCatalogItem {
   id: string;
+  simulationId?: string;
   title: string;
-  subject: 'Physics' | 'Chemistry' | 'Biology';
+  subject: 'Physics' | 'Chemistry' | 'Biology' | 'Mathematics';
   classRange: string;
+  board?: string;
+  topic?: string;
   curriculum: 'CBSE' | 'IGCSE' | 'All';
   difficulty: 'Beginner' | 'Intermediate' | 'Advanced';
   mode: '2D' | '3D' | 'Planned';
   enabled: boolean;
   published: boolean;
+  archived?: boolean;
   duration: string;
   description: string;
   formula: string;
-  simPreset: 'h2o' | 'carbon' | 'cell' | 'solenoid';
+  instructions?: string[];
+  conclusion?: string;
+  simPreset: string;
+  rendererKey?: string;
+  engineType?: string;
+  controls?: SimulationControlDef[];
+  sortOrder?: number;
+}
+
+export interface SimulationObservationRecord {
+  obsId: string;
+  simulationId: string;
+  userUid: string;
+  userName: string;
+  parameters: Record<string, number | string>;
+  observationText: string;
+  createdAt: string;
+}
+
+export interface SimulationCatalogStats {
+  total: number;
+  physics: number;
+  chemistry: number;
+  biology: number;
+  mathematics: number;
 }
 
 export interface VideoLectureItem {
@@ -491,6 +601,9 @@ export interface PublicSiteData {
   videos: SiteVideoItem[];
   announcements: SiteAnnouncementItem[];
   sampleTestQuestions: SampleTestQuestion[];
+  scheduledNotices?: AnnouncementV2Record[];
+  cmsItems?: SiteCmsItemRecord[];
+  sectionVisibility?: SiteSectionVisibilityRecord[];
 }
 
 export interface PasswordResetRequestItem {
@@ -530,8 +643,891 @@ export interface TeacherStudentRosterItem {
   curriculum: CurriculumType;
   admissionStatus: AdmissionStatus;
   accountStatus: AccountStatus;
-  feeStatus?: string;
 }
 
+export type ModuleFeatureKey =
+  | 'enquiries_admissions'
+  | 'student_portal'
+  | 'teacher_portal'
+  | 'international_portal'
+  | 'fee_management'
+  | 'notes'
+  | 'tests'
+  | 'live'
+  | 'labs'
+  | 'videos'
+  | 'recordings'
+  | 'announcements_events'
+  | 'analytics_reports';
 
+export interface FeatureVisibilityRules {
+  classes: string[];
+  boards: string[];
+  branches: string[];
+  batches: string[];
+}
 
+export interface FeatureFlagItem {
+  featureKey: ModuleFeatureKey;
+  label: string;
+  mode: 'paid' | 'free' | 'locked';
+  enabled: boolean;
+  visibilityRules: FeatureVisibilityRules;
+  updatedBy?: string | null;
+  updatedAt?: string;
+}
+
+export interface BatchRecordItem {
+  batchId: string;
+  name: string;
+  branchId: BranchId;
+  classLevel: string;
+  board: string;
+  subjects: string[];
+  teacherUid?: string | null;
+  teacherName?: string | null;
+  scheduleSummary?: string;
+  capacity: number;
+  enrolledCount: number;
+  seatsRemaining: number;
+  isFull: boolean;
+  archived: boolean;
+  published: boolean;
+}
+
+export interface FeePlanRecord {
+  planId: string;
+  name: string;
+  branchId: BranchId | 'all';
+  classLevel: string;
+  frequency: 'Monthly' | 'Quarterly' | 'Half-yearly' | 'Annual' | 'Custom';
+  amount: number;
+  currency: string;
+  description?: string;
+  active: boolean;
+}
+
+export interface FeeLedgerEntry {
+  ledgerId: string;
+  studentId: string;
+  studentUid?: string | null;
+  studentName?: string;
+  rollNo?: string;
+  classLevel?: string;
+  batchName?: string;
+  branchId: BranchId;
+  planId?: string | null;
+  billingLabel: string;
+  baseAmount: number;
+  discountAmount: number;
+  netAmount: number;
+  paidAmount: number;
+  dueAmount: number;
+  status: 'Paid' | 'Partial' | 'Unpaid';
+  paymentMethod?: string | null;
+  receiptNo?: string | null;
+  verifiedByUid?: string | null;
+  paidAt?: string | null;
+  notes?: string | null;
+  createdAt: string;
+}
+
+export interface FeeLedgerSummary {
+  totalBase: number;
+  totalDiscount: number;
+  totalNet: number;
+  totalCollected: number;
+  totalDue: number;
+}
+
+export interface SiteCmsItem {
+  itemId: string;
+  sectionType: 'testimonial' | 'event' | 'gallery' | 'faq' | 'important_link';
+  title: string;
+  subtitle: string;
+  body: string;
+  meta: Record<string, string>;
+  imageUrl: string;
+  linkUrl: string;
+  published: boolean;
+  sortOrder: number;
+}
+
+export interface SiteSectionVisibilityItem {
+  sectionKey: string;
+  label: string;
+  visible: boolean;
+  sortOrder: number;
+}
+
+export interface AdminAnalyticsPayload {
+  scope: BranchId | 'all';
+  counts: {
+    totalStudents: number;
+    activeStudents: number;
+    pendingApprovals: number;
+    newEnquiries: number;
+    totalBatches: number;
+    openEnquiriesByStatus: Record<string, number>;
+  };
+  feeTotals: {
+    totalCollected: number;
+    totalDue: number;
+    totalDiscount: number;
+    totalNet: number;
+    paidCount: number;
+    partialCount: number;
+    unpaidCount: number;
+  };
+  branchBreakdown: Array<{
+    branchId: BranchId;
+    branchName: string;
+    studentCount: number;
+    batchCount: number;
+    totalCapacity: number;
+    occupancyPct: number;
+    collectedFee: number;
+    dueFee: number;
+  }>;
+  monthlyRevenue: Array<{
+    monthKey: string;
+    label: string;
+    collected: number;
+    billed: number;
+  }>;
+  upcomingLiveClasses: Array<{
+    sessionId: string;
+    title: string;
+    branchId: BranchId | 'all';
+    batchId: string;
+    classLevel: string;
+    subject: string;
+    teacherName: string;
+    scheduledAt: string;
+    durationMinutes: number;
+    status: string;
+    mode: string;
+  }>;
+  upcomingExams: Array<{
+    examId: string;
+    title: string;
+    mode: string;
+    branchId: BranchId | 'all';
+    classLevel: string;
+    subject: string;
+    durationMinutes: number;
+    totalMarks: number;
+    startsAt?: string | null;
+    endsAt?: string | null;
+  }>;
+  attendanceRate: {
+    totalMarked: number;
+    presentCount: number;
+    lateCount: number;
+    absentCount: number;
+    ratePct: number | null;
+  };
+  recentPayments: Array<{
+    ledgerId: string;
+    studentId: string;
+    studentName: string;
+    branchId: BranchId;
+    billingLabel: string;
+    paidAmount: number;
+    dueAmount: number;
+    status: string;
+    paymentMethod?: string | null;
+    receiptNo?: string | null;
+    paidAt: string;
+  }>;
+}
+
+export interface AttendanceRecordItem {
+  recordId: string;
+  dateKey: string;
+  branchId: BranchId;
+  batchId: string;
+  studentId: string;
+  studentUid?: string | null;
+  studentName: string;
+  status: 'Present' | 'Absent' | 'Late' | 'Excused';
+  remarks: string;
+  markedByUid: string;
+  updatedAt: string;
+}
+
+export interface TeacherDashboardPayload {
+  profile: {
+    uid: string;
+    displayName: string;
+    email: string;
+    phoneNumber: string;
+    role: string;
+    branchId: BranchId;
+    branchScope: string;
+    subject: string;
+  } | null;
+  assignedBatches: Array<BatchRecordItem & { attendanceRatePct: number | null }>;
+  students: Array<{
+    studentId: string;
+    uid?: string | null;
+    rollNo: string;
+    fullName: string;
+    classId: string;
+    subject?: string | null;
+    subjects: string[];
+    batchId: string;
+    branchId: BranchId;
+    academicSession: string;
+    curriculum: CurriculumType;
+    board: string;
+    admissionStatus: AdmissionStatus;
+    accountStatus: AccountStatus;
+  }>;
+  upcomingLiveClasses: Array<{
+    sessionId: string;
+    title: string;
+    branchId: BranchId | 'all';
+    batchId: string;
+    classLevel: string;
+    subject: string;
+    teacherName: string;
+    scheduledAt: string;
+    durationMinutes: number;
+    status: string;
+    mode: string;
+    roomName: string;
+    meetingUrl: string;
+  }>;
+  assignments: Array<{
+    assignmentId: string;
+    title: string;
+    description: string;
+    branchId: BranchId | 'all';
+    classLevel: string;
+    batchId: string;
+    subject: string;
+    dueDate: string;
+    maxMarks: number;
+    authorName: string;
+    publishStatus: string;
+  }>;
+  exams: Array<{
+    examId: string;
+    title: string;
+    mode: string;
+    branchId: BranchId | 'all';
+    classLevel: string;
+    batchId: string;
+    subject: string;
+    durationMinutes: number;
+    totalMarks: number;
+    publishStatus: string;
+  }>;
+  attendanceToday: {
+    dateKey: string;
+    records: AttendanceRecordItem[];
+  };
+  announcements: Array<{
+    id: string;
+    title: string;
+    category: string;
+    body: string;
+    branchId: string;
+    target: string;
+    date: string;
+    author: string;
+    pinned: boolean;
+  }>;
+}
+
+export interface EffectiveFeatureAccessItem {
+  featureKey: ModuleFeatureKey | string;
+  label: string;
+  mode: 'free' | 'paid' | 'locked';
+  enabled: boolean;
+  visibleToStudent: boolean;
+  effectiveMode: 'free' | 'paid' | 'locked';
+  reason: string;
+}
+
+export interface StudentDashboardPayload {
+  profile: {
+    uid: string;
+    studentId: string;
+    rollNo: string;
+    displayName: string;
+    email: string;
+    phoneNumber: string;
+    branchId: BranchId;
+    batchId: string;
+    batchName: string;
+    classId: string;
+    board: string;
+    curriculum: CurriculumType;
+    subject: string;
+    subjects: string[];
+    academicSession: string;
+    admissionStatus: AdmissionStatus;
+    accountStatus: AccountStatus;
+    guardianName: string;
+    district: string;
+    state: string;
+    city: string;
+    country: string;
+  };
+  batch: {
+    batchId: string;
+    name: string;
+    teacherName?: string | null;
+    scheduleSummary: string;
+    classLevel: string;
+    board: string;
+  } | null;
+  feeSummary: {
+    feeAmount: number;
+    feePaid: number;
+    feeDue: number;
+    feeStatus: 'Paid' | 'Partial' | 'Unpaid';
+    latestReceiptNo?: string | null;
+    lastPaidDate?: string | null;
+    entries: FeeLedgerEntry[];
+  };
+  attendanceSummary: {
+    totalMarked: number;
+    presentCount: number;
+    absentCount: number;
+    lateCount: number;
+    excusedCount: number;
+    attendancePct: number | null;
+    recentRecords: Array<{
+      recordId: string;
+      dateKey: string;
+      batchId: string;
+      status: 'Present' | 'Absent' | 'Late' | 'Excused';
+      remarks: string;
+    }>;
+  };
+  upcomingLiveClasses: Array<{
+    sessionId: string;
+    title: string;
+    branchId: BranchId | 'all';
+    batchId: string;
+    classLevel: string;
+    subject: string;
+    teacherName: string;
+    scheduledAt: string;
+    durationMinutes: number;
+    status: string;
+    mode: string;
+    roomName: string;
+    meetingUrl: string;
+  }>;
+  timetable: Array<{
+    slotId: string;
+    batchId: string;
+    classLevel: string;
+    subject: string;
+    teacherName: string;
+    dayOfWeek: string;
+    startTimeIst: string;
+    endTimeIst: string;
+    roomOrLink: string;
+  }>;
+  assignments: Array<{
+    assignmentId: string;
+    title: string;
+    description: string;
+    subject: string;
+    batchId: string;
+    dueDate: string;
+    maxMarks: number;
+    authorName: string;
+    submissionStatus: string;
+    marksAwarded?: number | null;
+  }>;
+  exams: Array<{
+    examId: string;
+    title: string;
+    mode: string;
+    subject: string;
+    classLevel: string;
+    durationMinutes: number;
+    totalMarks: number;
+    startsAt?: string | null;
+    endsAt?: string | null;
+  }>;
+  recentAttempts: Array<{
+    attemptId: string;
+    examId: string;
+    examTitle: string;
+    subject: string;
+    mode: string;
+    status: string;
+    totalScore: number;
+    maxScore: number;
+    submittedAt?: string | null;
+  }>;
+  announcements: Array<{
+    id: string;
+    title: string;
+    category: string;
+    body: string;
+    target: string;
+    date: string;
+    author: string;
+    pinned: boolean;
+  }>;
+  resourceCounts: {
+    materialsCount: number;
+    videosCount: number;
+    simulationsCount: number;
+    videoProgressCount: number;
+  };
+  effectiveFeatures: EffectiveFeatureAccessItem[];
+}
+
+export type CbtQuestionType =
+  | 'mcq'
+  | 'true_false'
+  | 'short_answer'
+  | 'long_answer'
+  | 'fill_blank'
+  | 'matching';
+
+export interface QuestionBankV2Item {
+  questionId: string;
+  questionType: CbtQuestionType;
+  subject: string;
+  classLevel: string;
+  board: string;
+  chapter: string;
+  topic: string;
+  difficulty: 'Easy' | 'Medium' | 'Hard';
+  marks: number;
+  negativeMarks: number;
+  collectionTag: string;
+  prompt: string;
+  diagramUrl: string;
+  equationLatex: string;
+  options: string[];
+  matchPairs: Array<{ left: string; right: string }>;
+  correctAnswer?: string;
+  explanation?: string;
+  rubric?: string;
+  source: 'manual' | 'csv_import' | 'ai_generated';
+  status: 'approved' | 'draft' | 'archived';
+  authorUid: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CbtExamRecord {
+  examId: string;
+  title: string;
+  mode: 'live_test' | 'practice';
+  branchId: BranchId | 'all';
+  classLevel: string;
+  board: string;
+  batchId: string;
+  subject: string;
+  durationMinutes: number;
+  totalMarks: number;
+  negativeMarking: boolean;
+  randomizeQuestions: boolean;
+  questionIds: string[];
+  questionCount: number;
+  publishStatus: 'published' | 'draft';
+  startsAt?: string | null;
+  endsAt?: string | null;
+  showAnswersAfterClose: boolean;
+  createdByUid: string;
+  archived: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ExamTopicBreakdownItem {
+  topic: string;
+  correct: number;
+  total: number;
+  pendingManual: number;
+  marksEarned: number;
+  maxMarks: number;
+  accuracyPct: number | null;
+}
+
+export interface ExamAttemptRecord {
+  attemptId: string;
+  examId: string;
+  examTitle?: string;
+  examSubject?: string;
+  studentUid: string;
+  studentId?: string | null;
+  studentName: string;
+  branchId: BranchId;
+  mode: 'live_test' | 'practice';
+  status: 'in_progress' | 'submitted' | 'auto_submitted';
+  questionOrder: string[];
+  answers: Record<string, unknown>;
+  markedReview: string[];
+  autoScore: number;
+  manualScore: number;
+  totalScore: number;
+  maxScore: number;
+  topicBreakdown: ExamTopicBreakdownItem[];
+  integrityCount: number;
+  evaluationStatus: 'auto_graded' | 'pending_review' | 'graded';
+  deadlineAt?: number | null;
+  startedAt: string;
+  submittedAt?: string | null;
+  gradedByUid?: string | null;
+  gradedAt?: string | null;
+}
+
+export interface ExamStartResponse {
+  attempt: ExamAttemptRecord;
+  exam: CbtExamRecord;
+  questions: QuestionBankV2Item[];
+  answerKeyHidden: boolean;
+}
+
+export interface PracticeCheckResponse {
+  questionId: string;
+  answered: boolean;
+  requiresManual: boolean;
+  isCorrect: boolean | null;
+  marksEarned: number;
+  maxMarks: number;
+  correctAnswer: string;
+  explanation: string;
+}
+
+// ============================================================================
+// PHASE 5: LIVE CLASSES, MULTI-PAGE WHITEBOARD, TIMETABLE, LMS & ASSIGNMENTS
+// ============================================================================
+
+export interface LiveClassSessionRecord {
+  sessionId: string;
+  title: string;
+  branchId: BranchId | 'all';
+  batchId: string;
+  classLevel: string;
+  board: string;
+  subject: string;
+  teacherUid?: string | null;
+  teacherName: string;
+  scheduledAt: string;
+  durationMinutes: number;
+  status: 'scheduled' | 'live' | 'ended';
+  mode: 'livekit' | 'external' | 'whiteboard_only';
+  meetingUrl: string;
+  roomName: string;
+  simulationId?: string | null;
+  published: boolean;
+  startedAt?: string | null;
+  endedAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WhiteboardStroke {
+  id: string;
+  tool: 'pen' | 'highlighter' | 'eraser' | 'line' | 'rect' | 'circle' | 'text';
+  color: string;
+  width: number;
+  points: Array<{ x: number; y: number }>;
+  text?: string;
+}
+
+export interface WhiteboardPageData {
+  pageId: string;
+  title: string;
+  background: 'white' | 'graph' | 'lined' | 'black';
+  strokes: WhiteboardStroke[];
+}
+
+export interface LiveWhiteboardState {
+  sessionId: string;
+  pages: WhiteboardPageData[];
+  currentPage: number;
+  snapshotDataUrl?: string | null;
+  updatedBy?: string | null;
+  updatedAt: string;
+}
+
+export interface LiveClassMessageRecord {
+  msgId: string;
+  sessionId: string;
+  senderUid: string;
+  senderName: string;
+  senderRole: string;
+  messageType: 'chat' | 'hand_raise' | 'system';
+  body: string;
+  createdAt: string;
+}
+
+export interface LiveClassAttendanceRecord {
+  attendanceId: string;
+  sessionId: string;
+  userUid: string;
+  studentId?: string | null;
+  userName: string;
+  role: string;
+  joinedAt: string;
+  leftAt?: string | null;
+  status: string;
+}
+
+export interface TimetableSlotRecord {
+  slotId: string;
+  branchId: BranchId | 'all';
+  batchId: string;
+  classLevel: string;
+  subject: string;
+  teacherUid?: string | null;
+  teacherName: string;
+  dayOfWeek: string;
+  startTimeIst: string;
+  endTimeIst: string;
+  roomOrLink: string;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StudyMaterialV2Record {
+  materialId: string;
+  title: string;
+  branchId: BranchId | 'all';
+  classLevel: string;
+  board: string;
+  batchId: string;
+  subject: string;
+  chapter: string;
+  materialType: 'PDF Notes' | 'JPG Diagram' | 'Worksheet';
+  fileUrl: string;
+  fileDataUrl?: string | null;
+  mimeType?: string | null;
+  fileSizeLabel: string;
+  pagesLabel: string;
+  previewText: string;
+  teacherUid?: string | null;
+  teacherName: string;
+  publishStatus: 'published' | 'draft';
+  archived: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface VideoLectureV2Record {
+  videoId: string;
+  title: string;
+  branchId: BranchId | 'all';
+  classLevel: string;
+  board: string;
+  batchId: string;
+  subject: string;
+  chapter: string;
+  topic: string;
+  teacherName: string;
+  teacherUid?: string | null;
+  duration: string;
+  videoUrl: string;
+  thumbnailUrl: string;
+  objectives: string[];
+  notesSummary: string;
+  publishStatus: 'published' | 'draft';
+  archived: boolean;
+  createdAt: string;
+  updatedAt: string;
+  progressPct: number;
+  bookmarked: boolean;
+  studentNotes: string;
+}
+
+export interface AssignmentSubmissionRecord {
+  submissionId: string;
+  assignmentId: string;
+  studentUid: string;
+  studentId?: string | null;
+  studentName: string;
+  submissionText: string;
+  attachmentUrl: string;
+  attachmentDataUrl?: string | null;
+  status: 'submitted' | 'graded';
+  marksAwarded?: number | null;
+  teacherFeedback?: string | null;
+  gradedByUid?: string | null;
+  submittedAt: string;
+  gradedAt?: string | null;
+}
+
+export interface AssignmentV2Record {
+  assignmentId: string;
+  title: string;
+  description: string;
+  branchId: BranchId | 'all';
+  classLevel: string;
+  board: string;
+  batchId: string;
+  subject: string;
+  dueDate: string;
+  maxMarks: number;
+  attachmentUrl: string;
+  authorUid: string;
+  authorName: string;
+  publishStatus: 'published' | 'draft';
+  archived: boolean;
+  createdAt: string;
+  updatedAt: string;
+  submissionCount?: number;
+  gradedCount?: number;
+  mySubmission?: AssignmentSubmissionRecord | null;
+}
+
+export interface AnnouncementV2Record {
+  announcementId: string;
+  title: string;
+  category: string;
+  body: string;
+  posterUrl: string;
+  branchId: BranchId | 'all';
+  classLevel: string;
+  batchId: string;
+  audience: 'all' | 'student' | 'teacher' | 'public';
+  pinned: boolean;
+  publishStatus: 'published' | 'draft';
+  publishAt?: string | null;
+  eventDate?: string | null;
+  expiresAt?: string | null;
+  ctaLabel: string;
+  ctaUrl: string;
+  authorUid: string;
+  authorName: string;
+  scheduleState: 'active' | 'scheduled' | 'expired' | 'draft';
+  whatsappShareText: string;
+  archived: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface InAppNotificationRecord {
+  notifId: string;
+  targetUid: string;
+  targetRole?: string | null;
+  branchId?: string | null;
+  title: string;
+  body: string;
+  category: string;
+  linkRoute?: string | null;
+  isRead: boolean;
+  createdAt: string;
+}
+
+export type CmsSectionType = 'testimonial' | 'event' | 'gallery' | 'faq' | 'important_link';
+
+export interface SiteCmsItemRecord {
+  itemId: string;
+  sectionType: CmsSectionType;
+  title: string;
+  subtitle: string;
+  body: string;
+  meta: Record<string, string | number | boolean>;
+  imageUrl: string;
+  linkUrl: string;
+  published: boolean;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SiteSectionVisibilityRecord {
+  sectionKey: string;
+  label: string;
+  visible: boolean;
+  sortOrder: number;
+  updatedAt: string;
+}
+
+export interface AnalyticsOverviewPayload {
+  range: {
+    from: string;
+    to: string;
+    branchId: string;
+  };
+  roleView: 'financial_and_academic' | 'academic_only';
+  summary: {
+    attendanceTotal: number;
+    presentCount: number;
+    absentCount: number;
+    lateCount: number;
+    attendanceRatePct: number;
+    examAttemptCount: number;
+    avgExamPct: number;
+    activeVideoLearners: number;
+    avgVideoCompletionPct: number;
+    labObservationsCount: number;
+    activeLiveSessionsCount: number;
+  };
+  financialSummary: {
+    totalBilled: number;
+    totalCollected: number;
+    totalDue: number;
+    receiptCount: number;
+  } | null;
+  batchMetrics: Array<{
+    batchId: string;
+    branchId: string;
+    attendanceCount: number;
+    attendanceRatePct: number;
+    avgExamPct: number;
+    riskCount: number;
+  }>;
+  studentRiskRoster: Array<{
+    studentId: string;
+    fullName: string;
+    batchId: string;
+    branchId: string;
+    classId: string;
+    attendancePct: number | null;
+    avgExamPct: number | null;
+    videoPct: number | null;
+    riskScore: number;
+    riskLevel: 'Critical' | 'Moderate' | 'On Track';
+  }>;
+  exports: {
+    attendanceRows: Array<{
+      dateKey: string;
+      branchId: string;
+      batchId: string;
+      studentId: string;
+      studentName: string;
+      status: string;
+    }>;
+    examRows: Array<{
+      attemptId: string;
+      examId: string;
+      studentId: string;
+      studentName: string;
+      branchId: string;
+      mode: string;
+      totalScore: number;
+      maxScore: number;
+      percentage: number;
+      submittedAt: string;
+    }>;
+    feeRows?: Array<{
+      ledgerId: string;
+      studentId: string;
+      branchId: string;
+      billingLabel: string;
+      netAmount: number;
+      paidAmount: number;
+      dueAmount: number;
+      status: string;
+      receiptNo: string;
+      createdAt: string;
+    }>;
+  };
+}

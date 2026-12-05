@@ -110,8 +110,24 @@ export function validatePasswordStrength(password: string): {
   return { valid: true };
 }
 
-const DEFAULT_PERMISSIONS_BY_ROLE: Record<'admin' | 'teacher' | 'student' | 'international_student', string[]> = {
+export type SecurityRole = 'admin' | 'branch_manager' | 'teacher' | 'student' | 'international_student';
+
+const DEFAULT_PERMISSIONS_BY_ROLE: Record<SecurityRole, string[]> = {
   admin: ['*'],
+  branch_manager: [
+    'view_branch_students',
+    'manage_enquiries',
+    'manage_admissions',
+    'create_students',
+    'manage_batches',
+    'manage_fees',
+    'mark_attendance',
+    'publish_announcements',
+    'manage_materials',
+    'manage_timetable',
+    'view_branch_analytics',
+    'change_own_password',
+  ],
   teacher: [
     'view_assigned_students',
     'mark_attendance',
@@ -125,16 +141,11 @@ const DEFAULT_PERMISSIONS_BY_ROLE: Record<'admin' | 'teacher' | 'student' | 'int
   international_student: ['view_self_profile', 'view_learning_portal', 'take_exams', 'change_own_password'],
 };
 
-export function getDefaultPermissionsForRole(
-  role: 'admin' | 'teacher' | 'student' | 'international_student'
-): string[] {
+export function getDefaultPermissionsForRole(role: SecurityRole): string[] {
   return [...(DEFAULT_PERMISSIONS_BY_ROLE[role] || DEFAULT_PERMISSIONS_BY_ROLE.student)];
 }
 
-export function parsePermissions(
-  permissionsJson: string | null | undefined,
-  role: 'admin' | 'teacher' | 'student' | 'international_student'
-): string[] {
+export function parsePermissions(permissionsJson: string | null | undefined, role: SecurityRole): string[] {
   if (role === 'admin') return ['*'];
   if (!permissionsJson) return getDefaultPermissionsForRole(role);
   try {
@@ -222,7 +233,7 @@ export async function verifyPassword(password: string, hash: string): Promise<bo
 
 export interface SessionTokenPayload {
   uid: string;
-  role: 'admin' | 'teacher' | 'student' | 'international_student';
+  role: SecurityRole;
   branchId: 'sobhan' | 'allalpatti' | 'online-global';
   branchScope: 'all' | 'sobhan' | 'allalpatti' | 'online-global' | 'none';
   tokenVersion: number;

@@ -2,10 +2,13 @@ import React, { useEffect, useState } from 'react';
 import { useApp } from '../context/AppContext';
 import {
   approveAdminPasswordReset,
+  createAdminStaffApi,
   createAdminTeacher,
   fetchAdminPasswordResets,
+  fetchAdminStaffApi,
   fetchAdminTeachers,
   rejectAdminPasswordReset,
+  updateAdminStaffApi,
   updateAdminTeacher,
 } from '../services/apiService';
 import { BranchId, PasswordResetRequestItem, TeacherAccountSummary } from '../types';
@@ -63,13 +66,29 @@ export const AdminPasswordRecoveryPanel: React.FC = () => {
   const [tPerms, setTPerms] = useState<string[]>(TEACHER_PERMISSION_OPTIONS.map((p) => p.id));
   const [creatingTeacher, setCreatingTeacher] = useState(false);
 
+  const isSuperAdmin = currentUser?.role === 'admin';
+  const isAdminOrManager = currentUser?.role === 'admin' || currentUser?.role === 'branch_manager';
+  const [staffList, setStaffList] = useState<TeacherAccountSummary[]>([]);
+  const [sRole, setSRole] = useState<'branch_manager' | 'teacher'>('branch_manager');
+  const [sFullName, setSFullName] = useState('');
+  const [sEmail, setSEmail] = useState('');
+  const [sPhone, setSPhone] = useState('');
+  const [sBranch, setSBranch] = useState<BranchId>('sobhan');
+  const [sIssueTemp, setSIssueTemp] = useState(true);
+  const [creatingStaff, setCreatingStaff] = useState(false);
+
   const loadData = async () => {
-    if (currentUser?.role !== 'admin') return;
+    if (!isAdminOrManager) return;
     setLoading(true);
     try {
-      const [pwrRes, tchRes] = await Promise.all([fetchAdminPasswordResets(), fetchAdminTeachers()]);
+      const [pwrRes, tchRes, stfRes] = await Promise.all([
+        fetchAdminPasswordResets(),
+        fetchAdminTeachers(),
+        isSuperAdmin ? fetchAdminStaffApi() : Promise.resolve({ staff: [] }),
+      ]);
       setRequests(pwrRes.requests);
       setTeachers(tchRes.teachers);
+      setStaffList(stfRes.staff);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to load security queues.');
     } finally {
@@ -78,10 +97,13 @@ export const AdminPasswordRecoveryPanel: React.FC = () => {
   };
 
   useEffect(() => {
+    if (currentUser?.role === 'branch_manager') {
+      setTBranch(currentUser.branchId);
+    }
     void loadData();
-  }, [currentUser?.uid, currentUser?.role]);
+  }, [currentUser?.uid, currentUser?.role, currentUser?.branchId]);
 
-  if (currentUser?.role !== 'admin') return null;
+  if (!isAdminOrManager) return null;
 
   const handleApproveReset = async (req: PasswordResetRequestItem) => {
     setBusyId(req.request_id);
@@ -180,6 +202,64 @@ export const AdminPasswordRecoveryPanel: React.FC = () => {
       await loadData();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to update teacher permissions.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleCreateStaff = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!sFullName.trim() || (!sEmail.trim() && !sPhone.trim())) {
+      showToast('Enter staff full name and either email or +91 mobile number.');
+      return;
+    }
+    setCreatingStaff(true);
+    try {
+      const res = await createAdminStaffApi({
+        role: sRole,
+        fullName: sFullName.trim(),
+        email: sEmail.trim() || undefined,
+        phoneNumber: sPhone.trim() ? sPhone.replace(/\D/g, '') : undefined,
+        countryCode: '+91',
+        branchId: sBranch,
+        issueTemporaryPassword: sIssueTemp,
+      });
+      if (res.temporaryPassword) {
+        setIssuedSecretLink({
+          title: `One-Time Temporary Password for ${res.staff.displayName} (${sRole.replace('_', ' ')})`,
+          token: res.temporaryPassword,
+          urlPath: res.temporaryPassword,
+          expiresAt: Date.now() + 24 * 60 * 60 * 1000,
+        });
+      } else if (res.onboardingPath && res.onboardingToken) {
+        setIssuedSecretLink({
+          title: `One-Time Onboarding Link for ${res.staff.displayName}`,
+          token: res.onboardingToken,
+          urlPath: `${window.location.origin}${res.onboardingPath}`,
+          expiresAt: res.expiresAt || Date.now() + 24 * 60 * 60 * 1000,
+        });
+      }
+      setSFullName('');
+      setSEmail('');
+      setSPhone('');
+      showToast(`Created ${sRole.replace('_', ' ')} account for ${res.staff.displayName}.`);
+      await loadData();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to create staff account.');
+    } finally {
+      setCreatingStaff(false);
+    }
+  };
+
+  const handleToggleStaffStatus = async (staff: TeacherAccountSummary) => {
+    setBusyId(staff.uid);
+    try {
+      const nextStatus = staff.accountStatus === 'active' ? 'suspended' : 'active';
+      await updateAdminStaffApi(staff.uid, { accountStatus: nextStatus });
+      showToast(`${staff.displayName} marked ${nextStatus}.`);
+      await loadData();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to update staff status.');
     } finally {
       setBusyId(null);
     }
@@ -407,8 +487,9 @@ export const AdminPasswordRecoveryPanel: React.FC = () => {
                 />
                 <select
                   value={tBranch}
+                  disabled={!isSuperAdmin}
                   onChange={(e) => setTBranch(e.target.value as BranchId)}
-                  className="min-h-[38px] px-2 rounded-lg border border-light-outline-variant bg-light-surface-container-lowest"
+                  className="min-h-[38px] px-2 rounded-lg border border-light-outline-variant bg-light-surface-container-lowest disabled:opacity-75"
                 >
                   <option value="sobhan">Sobhan</option>
                   <option value="allalpatti">Allalpatti</option>
@@ -526,6 +607,125 @@ export const AdminPasswordRecoveryPanel: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* Super Admin Only: Branch Manager & Staff Onboarding */}
+      {isSuperAdmin && (
+        <div className="pt-4 border-t border-light-outline-variant/60 grid grid-cols-1 lg:grid-cols-12 gap-6 text-xs">
+          <form
+            onSubmit={handleCreateStaff}
+            className="lg:col-span-6 rounded-xl border border-light-outline-variant/60 bg-light-surface p-4 space-y-3"
+          >
+            <div>
+              <h3 className="font-title text-sm font-bold text-light-primary">
+                Provision Branch Manager &amp; Scoped Staff
+              </h3>
+              <p className="text-[11px] text-light-on-surface-variant">
+                Branch Managers can only view &amp; manage enquiries, admissions, students, and resets inside their assigned campus.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <select
+                value={sRole}
+                onChange={(e) => setSRole(e.target.value as 'branch_manager' | 'teacher')}
+                className="min-h-[38px] px-2.5 rounded-lg border border-light-outline-variant bg-light-surface-container-lowest font-semibold"
+              >
+                <option value="branch_manager">Branch Manager</option>
+                <option value="teacher">Teacher / Faculty</option>
+              </select>
+              <select
+                value={sBranch}
+                onChange={(e) => setSBranch(e.target.value as BranchId)}
+                className="min-h-[38px] px-2.5 rounded-lg border border-light-outline-variant bg-light-surface-container-lowest font-semibold"
+              >
+                <option value="sobhan">Sobhan Campus (HQ)</option>
+                <option value="allalpatti">Allalpatti Campus</option>
+                <option value="online-global">Global Online Wing</option>
+              </select>
+              <input
+                type="text"
+                value={sFullName}
+                onChange={(e) => setSFullName(e.target.value)}
+                placeholder="Staff full name *"
+                className="min-h-[38px] px-2.5 rounded-lg border border-light-outline-variant bg-light-surface-container-lowest"
+              />
+              <input
+                type="email"
+                value={sEmail}
+                onChange={(e) => setSEmail(e.target.value)}
+                placeholder="Work email (e.g., allalpatti@eri.edu.in)"
+                className="min-h-[38px] px-2.5 rounded-lg border border-light-outline-variant bg-light-surface-container-lowest"
+              />
+              <input
+                type="tel"
+                maxLength={10}
+                value={sPhone}
+                onChange={(e) => setSPhone(e.target.value.replace(/\D/g, ''))}
+                placeholder="+91 mobile (optional)"
+                className="min-h-[38px] px-2.5 rounded-lg border border-light-outline-variant bg-light-surface-container-lowest font-mono"
+              />
+              <label className="flex items-center gap-2 px-2.5 min-h-[38px] rounded-lg border border-light-outline-variant/60 bg-light-surface-container-lowest cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={sIssueTemp}
+                  onChange={(e) => setSIssueTemp(e.target.checked)}
+                />
+                <span className="text-[11px] font-medium">Generate one-time temp password (must change on 1st login)</span>
+              </label>
+            </div>
+            <button
+              type="submit"
+              disabled={creatingStaff}
+              className="w-full min-h-[40px] rounded-lg bg-light-primary text-light-on-primary font-label font-semibold hover:bg-light-secondary disabled:opacity-60 cursor-pointer"
+            >
+              {creatingStaff ? 'Provisioning Staff...' : 'Provision Branch Staff Account'}
+            </button>
+          </form>
+
+          <div className="lg:col-span-6 space-y-2">
+            <h3 className="font-title text-sm font-bold text-light-primary">
+              Branch Managers &amp; Staff Directory ({staffList.length})
+            </h3>
+            {staffList.length === 0 ? (
+              <p className="text-[11px] text-light-on-surface-variant rounded-xl border border-dashed border-light-outline-variant p-4">
+                No branch managers provisioned yet.
+              </p>
+            ) : (
+              <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                {staffList.map((st) => (
+                  <div
+                    key={st.uid}
+                    className="rounded-lg border border-light-outline-variant/60 bg-light-surface p-3 flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-bold text-light-primary truncate">
+                        {st.displayName}{' '}
+                        <span className="ml-1 px-1.5 py-0.5 rounded bg-light-primary-container text-light-on-primary-container text-[10px] uppercase">
+                          {st.role.replace('_', ' ')}
+                        </span>
+                      </p>
+                      <p className="text-[11px] text-light-on-surface-variant truncate">
+                        Branch: <strong>{st.branchId}</strong> • {st.email || st.phoneNumber}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busyId === st.uid}
+                      onClick={() => void handleToggleStaffStatus(st)}
+                      className={`px-2.5 py-1 rounded text-[10px] font-semibold cursor-pointer shrink-0 ${
+                        st.accountStatus === 'active'
+                          ? 'border border-light-error/40 text-light-error'
+                          : 'bg-success text-on-success'
+                      }`}
+                    >
+                      {st.accountStatus === 'active' ? 'Suspend' : 'Reactivate'}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Reject Reason Modal */}
       {rejectTarget && (

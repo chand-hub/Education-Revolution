@@ -1,24 +1,49 @@
 import React, { useEffect, useState } from 'react';
 import { useApp } from '../context/AppContext';
 import {
+  createAnnouncementV2Api,
+  createCmsItemApi,
   deleteAdminCourseApi,
   deleteAdminPosterApi,
   deleteAdminSiteAnnouncementApi,
   deleteAdminTeacherApi,
   deleteAdminVideoApi,
+  deleteAnnouncementV2Api,
+  deleteCmsItemApi,
+  fetchAnnouncementsV2Api,
+  fetchCmsItemsApi,
+  fetchSiteVisibilityApi,
   saveAdminCourseApi,
   saveAdminPosterApi,
-  saveAdminSiteAnnouncementApi,
   saveAdminTeacherApi,
   saveAdminVideoApi,
   updateAdminBranchesApi,
   updateAdminContactApi,
+  updateAnnouncementV2Api,
+  updateCmsItemApi,
+  updateSiteVisibilityApi,
 } from '../services/apiService';
 import { IMAGES } from '../data/instituteCatalog';
 import { SafeImage } from './SafeImage';
-import { SiteBranchItem, SiteContactConfig } from '../types';
+import {
+  AnnouncementV2Record,
+  CmsSectionType,
+  SiteBranchItem,
+  SiteCmsItemRecord,
+  SiteContactConfig,
+  SiteSectionVisibilityRecord,
+} from '../types';
 
-type ManagerTab = 'branches' | 'contact' | 'posters' | 'courses' | 'teachers' | 'videos' | 'announcements';
+type ManagerTab =
+  | 'branches'
+  | 'contact'
+  | 'sections'
+  | 'cms_blocks'
+  | 'posters'
+  | 'courses'
+  | 'teachers'
+  | 'videos'
+  | 'announcements';
 
 export const AdminSiteManager: React.FC = () => {
   const { publicSiteData, refreshPublicSiteData, showToast } = useApp();
@@ -70,11 +95,45 @@ export const AdminSiteManager: React.FC = () => {
   const [videoThumb, setVideoThumb] = useState<string>(IMAGES.smartBoardHeart);
   const [videoDesc, setVideoDesc] = useState('');
 
-  // New Announcement state
+  // Scheduled Announcements V2 state
   const [annTitle, setAnnTitle] = useState('');
   const [annCategory, setAnnCategory] = useState('Institute Notice');
-  const [annDateLabel, setAnnDateLabel] = useState('2026–27 Session');
+  const [annAudience, setAnnAudience] = useState<'all' | 'student' | 'teacher' | 'public'>('all');
+  const [annBranch, setAnnBranch] = useState('all');
+  const [annEventDate, setAnnEventDate] = useState('');
+  const [annPublishAt, setAnnPublishAt] = useState('');
+  const [annExpiresAt, setAnnExpiresAt] = useState('');
+  const [annPublishStatus, setAnnPublishStatus] = useState<'published' | 'draft'>('published');
+  const [annPinned, setAnnPinned] = useState(false);
+  const [annNotifyEmail, setAnnNotifyEmail] = useState(false);
   const [annBody, setAnnBody] = useState('');
+  const [scheduledNotices, setScheduledNotices] = useState<AnnouncementV2Record[]>([]);
+
+  // Section visibility & CMS blocks state
+  const [sectionsDraft, setSectionsDraft] = useState<SiteSectionVisibilityRecord[]>([]);
+  const [cmsItems, setCmsItems] = useState<SiteCmsItemRecord[]>([]);
+  const [cmsType, setCmsType] = useState<CmsSectionType>('event');
+  const [cmsTitle, setCmsTitle] = useState('');
+  const [cmsSubtitle, setCmsSubtitle] = useState('');
+  const [cmsBody, setCmsBody] = useState('');
+  const [cmsImageUrl, setCmsImageUrl] = useState('');
+  const [cmsLinkUrl, setCmsLinkUrl] = useState('');
+  const [cmsEventDate, setCmsEventDate] = useState('');
+
+  const loadPhase7CmsData = async () => {
+    try {
+      const [annRes, cmsRes, visRes] = await Promise.all([
+        fetchAnnouncementsV2Api({ includeScheduled: true }),
+        fetchCmsItemsApi({ includeDrafts: true }),
+        fetchSiteVisibilityApi(),
+      ]);
+      setScheduledNotices(annRes.announcements || []);
+      setCmsItems(cmsRes.items || []);
+      setSectionsDraft(visRes.sections || []);
+    } catch {
+      // Fallback safely to publicSiteData
+    }
+  };
 
   useEffect(() => {
     if (publicSiteData?.branches) {
@@ -83,7 +142,14 @@ export const AdminSiteManager: React.FC = () => {
     if (publicSiteData?.contact) {
       setContactDraft(publicSiteData.contact);
     }
+    if (publicSiteData?.sectionVisibility && sectionsDraft.length === 0) {
+      setSectionsDraft(publicSiteData.sectionVisibility);
+    }
   }, [publicSiteData]);
+
+  useEffect(() => {
+    void loadPhase7CmsData();
+  }, []);
 
   const handleFileUpload = (file: File | undefined, onLoaded: (dataUrl: string) => void) => {
     if (!file) return;
@@ -239,18 +305,85 @@ export const AdminSiteManager: React.FC = () => {
     if (!annTitle.trim() || !annBody.trim()) return;
     setBusy(true);
     try {
-      await saveAdminSiteAnnouncementApi({
+      const res = await createAnnouncementV2Api({
         title: annTitle.trim(),
-        category: annCategory.trim(),
-        dateLabel: annDateLabel.trim(),
+        category: annCategory.trim() || 'Institute Notice',
         body: annBody.trim(),
+        branchId: annBranch,
+        audience: annAudience,
+        pinned: annPinned,
+        publishStatus: annPublishStatus,
+        publishAt: annPublishAt ? new Date(annPublishAt).toISOString() : null,
+        eventDate: annEventDate.trim() || null,
+        expiresAt: annExpiresAt ? new Date(annExpiresAt).toISOString() : null,
+        notifyEmail: annNotifyEmail,
       });
-      await refreshPublicSiteData();
+      await Promise.all([refreshPublicSiteData(), loadPhase7CmsData()]);
       setAnnTitle('');
       setAnnBody('');
-      showToast('Public announcement published.');
+      setAnnEventDate('');
+      setAnnPublishAt('');
+      setAnnExpiresAt('');
+      setAnnPinned(false);
+      showToast(
+        res.notifiedCount > 0
+          ? `Announcement saved (${res.notifiedCount} in-app notifications sent).`
+          : 'Scheduled / draft announcement saved.'
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to publish announcement.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveSections = async () => {
+    if (sectionsDraft.length === 0) return;
+    setBusy(true);
+    try {
+      const res = await updateSiteVisibilityApi(
+        sectionsDraft.map((s) => ({
+          sectionKey: s.sectionKey,
+          visible: s.visible,
+          sortOrder: s.sortOrder,
+          label: s.label,
+        }))
+      );
+      setSectionsDraft(res.sections);
+      await refreshPublicSiteData();
+      showToast('Homepage section visibility saved.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to save section visibility.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateCmsItem = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cmsTitle.trim()) return;
+    setBusy(true);
+    try {
+      await createCmsItemApi({
+        sectionType: cmsType,
+        title: cmsTitle.trim(),
+        subtitle: cmsSubtitle.trim(),
+        body: cmsBody.trim(),
+        imageUrl: cmsImageUrl.trim(),
+        linkUrl: cmsLinkUrl.trim(),
+        published: true,
+        meta: cmsEventDate ? { eventDate: cmsEventDate.trim() } : {},
+      });
+      await Promise.all([refreshPublicSiteData(), loadPhase7CmsData()]);
+      setCmsTitle('');
+      setCmsSubtitle('');
+      setCmsBody('');
+      setCmsImageUrl('');
+      setCmsLinkUrl('');
+      setCmsEventDate('');
+      showToast('Homepage CMS item published.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to save CMS item.');
     } finally {
       setBusy(false);
     }
@@ -259,11 +392,13 @@ export const AdminSiteManager: React.FC = () => {
   const TABS: Array<{ id: ManagerTab; label: string; icon: string }> = [
     { id: 'branches', label: 'Branches & Maps', icon: 'location_on' },
     { id: 'contact', label: 'Contact & Social', icon: 'contact_phone' },
+    { id: 'sections', label: 'Page Sections', icon: 'view_agenda' },
+    { id: 'cms_blocks', label: 'Events, Gallery & FAQs', icon: 'dashboard_customize' },
     { id: 'posters', label: 'Posters & Slides', icon: 'collections' },
     { id: 'courses', label: 'Courses', icon: 'menu_book' },
     { id: 'teachers', label: 'Teachers', icon: 'school' },
     { id: 'videos', label: 'Classroom Videos', icon: 'play_circle' },
-    { id: 'announcements', label: 'Notices', icon: 'campaign' },
+    { id: 'announcements', label: 'Scheduled Notices', icon: 'campaign' },
   ];
 
   return (
@@ -483,6 +618,174 @@ export const AdminSiteManager: React.FC = () => {
             </button>
           </div>
         </form>
+      )}
+
+      {/* 2B. PAGE SECTIONS VISIBILITY */}
+      {tab === 'sections' && (
+        <div className="space-y-4 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-light-on-surface-variant">
+              Toggle which public homepage blocks are visible to visitors without touching source code.
+            </p>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleSaveSections()}
+              className="px-4 min-h-[38px] rounded-lg bg-light-primary text-light-on-primary font-label font-semibold cursor-pointer disabled:opacity-60"
+            >
+              {busy ? 'Saving...' : 'Save Section Visibility'}
+            </button>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            {sectionsDraft.map((sec) => (
+              <label
+                key={sec.sectionKey}
+                className="flex items-center justify-between gap-3 rounded-xl border border-light-outline-variant/70 bg-light-surface p-3.5 cursor-pointer"
+              >
+                <div>
+                  <p className="font-bold text-light-primary">{sec.label}</p>
+                  <p className="font-mono text-[10px] text-light-on-surface-variant">{sec.sectionKey}</p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={sec.visible}
+                  onChange={(e) =>
+                    setSectionsDraft((prev) =>
+                      prev.map((item) =>
+                        item.sectionKey === sec.sectionKey ? { ...item, visible: e.target.checked } : item
+                      )
+                    )
+                  }
+                  className="w-4 h-4 accent-light-primary cursor-pointer"
+                />
+              </label>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* 2C. CMS BLOCKS (EVENTS, GALLERY, FAQS, IMPORTANT LINKS, TESTIMONIALS) */}
+      {tab === 'cms_blocks' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 text-xs">
+          <form
+            onSubmit={handleCreateCmsItem}
+            className="lg:col-span-5 space-y-3 p-4 rounded-xl border border-light-outline-variant/60 bg-light-surface"
+          >
+            <h3 className="font-title text-sm font-bold text-light-primary">
+              Add Homepage Event / Gallery / FAQ / Link
+            </h3>
+            <select
+              value={cmsType}
+              onChange={(e) => setCmsType(e.target.value as CmsSectionType)}
+              className="w-full h-9 px-2.5 rounded border border-light-outline-variant bg-light-surface-container-lowest"
+            >
+              <option value="event">Upcoming Event / Workshop</option>
+              <option value="gallery">Campus Photo Gallery Item</option>
+              <option value="faq">Frequently Asked Question (FAQ)</option>
+              <option value="important_link">Important Link / Admission Portal</option>
+              <option value="testimonial">Verified Student Testimonial</option>
+            </select>
+            <input
+              type="text"
+              value={cmsTitle}
+              onChange={(e) => setCmsTitle(e.target.value)}
+              placeholder="Title / Question *"
+              className="w-full h-9 px-3 rounded border border-light-outline-variant bg-light-surface-container-lowest"
+            />
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                type="text"
+                value={cmsSubtitle}
+                onChange={(e) => setCmsSubtitle(e.target.value)}
+                placeholder="Subtitle / Branch / Category"
+                className="h-9 px-2.5 rounded border border-light-outline-variant bg-light-surface-container-lowest"
+              />
+              <input
+                type="date"
+                value={cmsEventDate}
+                onChange={(e) => setCmsEventDate(e.target.value)}
+                title="Optional Event Date"
+                className="h-9 px-2.5 rounded border border-light-outline-variant bg-light-surface-container-lowest"
+              />
+            </div>
+            <textarea
+              rows={2}
+              value={cmsBody}
+              onChange={(e) => setCmsBody(e.target.value)}
+              placeholder="Answer, event details, or verified caption"
+              className="w-full p-2.5 rounded border border-light-outline-variant bg-light-surface-container-lowest"
+            />
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                type="text"
+                value={cmsImageUrl}
+                onChange={(e) => setCmsImageUrl(e.target.value)}
+                placeholder="Image path (/assets/...)"
+                className="h-9 px-2.5 rounded border border-light-outline-variant bg-light-surface-container-lowest font-mono text-[11px]"
+              />
+              <input
+                type="text"
+                value={cmsLinkUrl}
+                onChange={(e) => setCmsLinkUrl(e.target.value)}
+                placeholder="Optional link (/... or https://)"
+                className="h-9 px-2.5 rounded border border-light-outline-variant bg-light-surface-container-lowest font-mono text-[11px]"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={busy}
+              className="w-full min-h-[40px] rounded-lg bg-light-primary text-light-on-primary font-label font-semibold cursor-pointer disabled:opacity-60"
+            >
+              {busy ? 'Publishing...' : 'Add Homepage Content Block'}
+            </button>
+          </form>
+
+          <div className="lg:col-span-7 space-y-2.5 max-h-[420px] overflow-y-auto pr-1">
+            {cmsItems.map((item) => (
+              <div
+                key={item.itemId}
+                className="rounded-xl border border-light-outline-variant/70 p-3 bg-light-surface flex items-start justify-between gap-3"
+              >
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="px-2 py-0.5 rounded bg-light-primary-container text-light-on-primary-container font-mono text-[10px] font-bold uppercase">
+                      {item.sectionType}
+                    </span>
+                    <span className="font-mono text-[10px] text-light-on-surface-variant">
+                      {item.published ? 'Published' : 'Hidden'}
+                    </span>
+                  </div>
+                  <p className="font-bold text-light-primary truncate">{item.title}</p>
+                  {item.body && <p className="text-[11px] text-light-on-surface-variant line-clamp-2">{item.body}</p>}
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await updateCmsItemApi(item.itemId, { published: !item.published });
+                      await Promise.all([refreshPublicSiteData(), loadPhase7CmsData()]);
+                      showToast(item.published ? 'Item hidden from homepage.' : 'Item published live.');
+                    }}
+                    className="px-2.5 py-1 rounded border border-light-outline-variant font-semibold text-[11px] cursor-pointer"
+                  >
+                    {item.published ? 'Hide' : 'Show'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await deleteCmsItemApi(item.itemId);
+                      await Promise.all([refreshPublicSiteData(), loadPhase7CmsData()]);
+                      showToast('CMS item removed.');
+                    }}
+                    className="text-[11px] font-semibold text-light-error hover:underline cursor-pointer"
+                  >
+                    Delete
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
       )}
 
       {/* 3. POSTERS */}
@@ -851,11 +1154,13 @@ export const AdminSiteManager: React.FC = () => {
         </div>
       )}
 
-      {/* 7. ANNOUNCEMENTS */}
+      {/* 7. SCHEDULED ANNOUNCEMENTS & NOTICES */}
       {tab === 'announcements' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 text-xs">
           <form onSubmit={handleAddAnnouncement} className="lg:col-span-5 space-y-3 p-4 rounded-xl border border-light-outline-variant/60 bg-light-surface">
-            <h3 className="font-title text-sm font-bold text-light-primary">Publish Verified Notice / Rating Update</h3>
+            <h3 className="font-title text-sm font-bold text-light-primary">
+              Schedule Institute Announcement / Event
+            </h3>
             <input
               type="text"
               value={annTitle}
@@ -868,39 +1173,162 @@ export const AdminSiteManager: React.FC = () => {
                 type="text"
                 value={annCategory}
                 onChange={(e) => setAnnCategory(e.target.value)}
-                placeholder="Category"
+                placeholder="Category (Admissions / Exam)"
                 className="h-9 px-2.5 rounded border border-light-outline-variant bg-light-surface-container-lowest"
               />
-              <input
-                type="text"
-                value={annDateLabel}
-                onChange={(e) => setAnnDateLabel(e.target.value)}
-                placeholder="Date / Branch"
+              <select
+                value={annBranch}
+                onChange={(e) => setAnnBranch(e.target.value)}
                 className="h-9 px-2.5 rounded border border-light-outline-variant bg-light-surface-container-lowest"
-              />
+              >
+                <option value="all">All ERI Branches</option>
+                <option value="sobhan">Sobhan Branch</option>
+                <option value="allalpatti">Allalpatti Branch</option>
+                <option value="online-global">Global Online</option>
+              </select>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <select
+                value={annAudience}
+                onChange={(e) => setAnnAudience(e.target.value as 'all' | 'student' | 'teacher' | 'public')}
+                className="h-9 px-2.5 rounded border border-light-outline-variant bg-light-surface-container-lowest"
+              >
+                <option value="all">All Users + Homepage</option>
+                <option value="student">Students Only</option>
+                <option value="teacher">Faculty Only</option>
+                <option value="public">Public Visitors</option>
+              </select>
+              <select
+                value={annPublishStatus}
+                onChange={(e) => setAnnPublishStatus(e.target.value as 'published' | 'draft')}
+                className="h-9 px-2.5 rounded border border-light-outline-variant bg-light-surface-container-lowest"
+              >
+                <option value="published">Published / Scheduled</option>
+                <option value="draft">Save as Draft</option>
+              </select>
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <label className="block text-[10px] font-semibold text-light-on-surface-variant mb-0.5">Event Date</label>
+                <input
+                  type="date"
+                  value={annEventDate}
+                  onChange={(e) => setAnnEventDate(e.target.value)}
+                  className="w-full h-8 px-2 rounded border border-light-outline-variant bg-light-surface-container-lowest"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-semibold text-light-on-surface-variant mb-0.5">Publish At</label>
+                <input
+                  type="datetime-local"
+                  value={annPublishAt}
+                  onChange={(e) => setAnnPublishAt(e.target.value)}
+                  className="w-full h-8 px-1.5 rounded border border-light-outline-variant bg-light-surface-container-lowest text-[10px]"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-semibold text-light-on-surface-variant mb-0.5">Expires At</label>
+                <input
+                  type="datetime-local"
+                  value={annExpiresAt}
+                  onChange={(e) => setAnnExpiresAt(e.target.value)}
+                  className="w-full h-8 px-1.5 rounded border border-light-outline-variant bg-light-surface-container-lowest text-[10px]"
+                />
+              </div>
             </div>
             <textarea
               rows={3}
               value={annBody}
               onChange={(e) => setAnnBody(e.target.value)}
-              placeholder="Notice details *"
+              placeholder="Announcement body & instructions *"
               className="w-full p-2.5 rounded border border-light-outline-variant bg-light-surface-container-lowest"
             />
+            <div className="flex flex-wrap items-center gap-4 text-[11px]">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={annPinned}
+                  onChange={(e) => setAnnPinned(e.target.checked)}
+                />
+                <span>Pin to top</span>
+              </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={annNotifyEmail}
+                  onChange={(e) => setAnnNotifyEmail(e.target.checked)}
+                />
+                <span>Send Resend email if configured</span>
+              </label>
+            </div>
             <button
               type="submit"
               disabled={busy}
-              className="w-full min-h-[40px] rounded-lg bg-light-primary text-light-on-primary font-label font-semibold cursor-pointer"
+              className="w-full min-h-[40px] rounded-lg bg-light-primary text-light-on-primary font-label font-semibold cursor-pointer disabled:opacity-60"
             >
-              Publish Public Notice
+              {busy ? 'Publishing...' : 'Save & Schedule Notice'}
             </button>
           </form>
 
-          <div className="lg:col-span-7 space-y-2.5">
+          <div className="lg:col-span-7 space-y-2.5 max-h-[460px] overflow-y-auto pr-1">
+            {scheduledNotices.map((a) => (
+              <div key={a.announcementId} className="rounded-xl border border-light-outline-variant/70 p-3.5 bg-light-surface flex items-start justify-between gap-3">
+                <div className="space-y-1 min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                    {a.pinned && (
+                      <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 font-bold">PINNED</span>
+                    )}
+                    <span className="font-bold text-light-secondary">
+                      {a.category} • {a.branchId.toUpperCase()} • {a.audience}
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded bg-light-surface-container text-light-primary uppercase">
+                      {a.scheduleState}
+                    </span>
+                    {a.eventDate && <span className="text-light-on-surface-variant">Event: {a.eventDate}</span>}
+                  </div>
+                  <p className="font-bold text-light-primary">{a.title}</p>
+                  <p className="text-[11px] text-light-on-surface-variant">{a.body}</p>
+                </div>
+                <div className="flex flex-col items-end gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await navigator.clipboard?.writeText(a.whatsappShareText).catch(() => undefined);
+                      showToast('WhatsApp announcement message copied.');
+                    }}
+                    className="px-2 py-1 rounded border border-light-outline-variant text-[10px] font-semibold cursor-pointer"
+                  >
+                    Copy WhatsApp
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await updateAnnouncementV2Api(a.announcementId, { pinned: !a.pinned });
+                      await Promise.all([refreshPublicSiteData(), loadPhase7CmsData()]);
+                    }}
+                    className="text-[10px] font-semibold text-light-primary hover:underline cursor-pointer"
+                  >
+                    {a.pinned ? 'Unpin' : 'Pin'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await deleteAnnouncementV2Api(a.announcementId);
+                      await Promise.all([refreshPublicSiteData(), loadPhase7CmsData()]);
+                      showToast('Notice archived.');
+                    }}
+                    className="text-[10px] font-semibold text-light-error hover:underline cursor-pointer"
+                  >
+                    Delete
+                  </button>
+                </div>
+              </div>
+            ))}
             {(publicSiteData?.announcements || []).map((a) => (
-              <div key={a.id} className="rounded-xl border border-light-outline-variant/70 p-3.5 bg-light-surface flex items-start justify-between gap-3">
+              <div key={a.id} className="rounded-xl border border-light-outline-variant/40 p-3 bg-light-surface-container-low flex items-start justify-between gap-3">
                 <div>
                   <span className="font-mono text-[10px] font-bold text-light-secondary">
-                    {a.category} • {a.dateLabel}
+                    Legacy Site Notice • {a.category} • {a.dateLabel}
                   </span>
                   <p className="font-bold text-light-primary">{a.title}</p>
                   <p className="text-[11px] text-light-on-surface-variant mt-0.5">{a.body}</p>

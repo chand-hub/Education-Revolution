@@ -71,6 +71,7 @@ const ai = process.env.GEMINI_API_KEY
 
 export interface AuthenticatedContext {
   uid: string;
+  studentId?: string | null;
   email?: string;
   emailVerified: boolean;
   phoneNumber?: string;
@@ -182,6 +183,7 @@ function sanitizeAccount(acc: AuthAccountRow) {
     emailVerified: Boolean(acc.email_verified),
     admissionStatus: acc.admission_status,
     accountStatus: acc.account_status,
+    mustChangePassword: Boolean(acc.must_change_password),
     enrollmentStatus:
       acc.admission_status === 'Admitted'
         ? 'enrolled'
@@ -335,6 +337,7 @@ export function createServerApp(options?: { dbPath?: string }) {
         status: 200,
         ctx: {
           uid: account.uid,
+          studentId: account.student_id || null,
           email: account.email || undefined,
           emailVerified: Boolean(account.email_verified),
           phoneNumber: account.phone_e164 || undefined,
@@ -387,6 +390,7 @@ export function createServerApp(options?: { dbPath?: string }) {
         decoded,
         ctx: {
           uid: decoded.uid,
+          studentId: existingAcc?.student_id || null,
           email: decoded.email,
           emailVerified: Boolean(decoded.email_verified),
           phoneNumber: decoded.phone_number,
@@ -428,7 +432,16 @@ export function createServerApp(options?: { dbPath?: string }) {
   async function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
     await requireAuth(req, res, () => {
       if (req.authCtx?.role !== 'admin') {
-        return res.status(403).json({ error: 'Administrator privileges required.' });
+        return res.status(403).json({ error: 'Super Administrator privileges required.' });
+      }
+      return next();
+    });
+  }
+
+  async function requireAdminOrManager(req: AuthedRequest, res: Response, next: NextFunction) {
+    await requireAuth(req, res, () => {
+      if (req.authCtx?.role !== 'admin' && req.authCtx?.role !== 'branch_manager') {
+        return res.status(403).json({ error: 'Administrator or Branch Manager privileges required.' });
       }
       return next();
     });
@@ -436,7 +449,7 @@ export function createServerApp(options?: { dbPath?: string }) {
 
   async function requireStaffOrAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
     await requireAuth(req, res, () => {
-      if (req.authCtx?.role !== 'admin' && req.authCtx?.role !== 'teacher') {
+      if (req.authCtx?.role !== 'admin' && req.authCtx?.role !== 'branch_manager' && req.authCtx?.role !== 'teacher') {
         return res.status(403).json({ error: 'Staff or Administrator privileges required.' });
       }
       return next();
@@ -727,16 +740,24 @@ export function createServerApp(options?: { dbPath?: string }) {
     if (!ensureHttpsForPasswordAuth(req, res)) return;
     if (!checkRateLimit(req, res, 'admin_login', 10, 15 * 60 * 1000)) return;
     try {
-      const { phoneNumber, countryCode = '+91', password } = req.body as {
+      const { phoneNumber, identifier, email, countryCode = '+91', password } = req.body as {
         phoneNumber?: string;
+        identifier?: string;
+        email?: string;
         countryCode?: string;
         password?: string;
       };
-      if (!phoneNumber || !password) {
-        return res.status(400).json({ error: 'Mobile number and password are required.' });
+      const rawId = String(identifier || email || phoneNumber || '').trim();
+      if (!rawId || !password) {
+        return res.status(400).json({ error: 'Mobile number or email and password are required.' });
       }
-      const normalized = normalizePhoneNumber(countryCode, phoneNumber);
-      const account = store.getAccountByPhone(normalized.e164);
+      let account: AuthAccountRow | null = null;
+      if (rawId.includes('@')) {
+        account = store.getAccountByEmail(rawId.toLowerCase());
+      } else {
+        const normalized = normalizePhoneNumber(countryCode, rawId);
+        account = store.getAccountByPhone(normalized.e164);
+      }
 
       if (account && account.locked_until && account.locked_until > Date.now()) {
         const retryAfterSec = Math.max(1, Math.ceil((account.locked_until - Date.now()) / 1000));
@@ -747,7 +768,7 @@ export function createServerApp(options?: { dbPath?: string }) {
         });
       }
 
-      if (!account || account.role !== 'admin' || !account.password_hash) {
+      if (!account || (account.role !== 'admin' && account.role !== 'branch_manager') || !account.password_hash) {
         return res.status(401).json({ error: 'Invalid credentials.' });
       }
       const valid = await verifyPassword(password, account.password_hash);
@@ -757,7 +778,7 @@ export function createServerApp(options?: { dbPath?: string }) {
         store.recordFailedLogin(account.uid, nextAttempts, lockMs > 0 ? Date.now() + lockMs : null);
         store.writeAuditLog({
           actorUid: account.uid,
-          actorRole: 'admin',
+          actorRole: account.role,
           action: 'ADMIN_LOGIN_FAILED',
           targetPath: `admins/${account.uid}`,
           branchId: account.branch_scope,
@@ -776,20 +797,22 @@ export function createServerApp(options?: { dbPath?: string }) {
       }
 
       const freshAccount = store.getAccountByUid(account.uid)!;
+      const effectiveScope: ServerBranchScope =
+        freshAccount.role === 'admin' ? freshAccount.branch_scope : freshAccount.branch_id;
       const token = signSessionToken({
         uid: freshAccount.uid,
-        role: 'admin',
+        role: freshAccount.role,
         branchId: freshAccount.branch_id,
-        branchScope: freshAccount.branch_scope,
+        branchScope: effectiveScope,
         tokenVersion: freshAccount.token_version,
       });
       const csrfToken = setSessionCookie(res, req, token);
       store.writeAuditLog({
         actorUid: freshAccount.uid,
-        actorRole: 'admin',
+        actorRole: freshAccount.role,
         action: 'ADMIN_LOGIN_SUCCESS',
         targetPath: `admins/${freshAccount.uid}`,
-        branchId: freshAccount.branch_scope,
+        branchId: effectiveScope,
       });
 
       return res.json({ token, csrfToken, user: sanitizeAccount(freshAccount) });
@@ -1259,7 +1282,7 @@ export function createServerApp(options?: { dbPath?: string }) {
       store.db
         .prepare(
           `UPDATE auth_accounts
-           SET password_hash = ?, password_updated_at = ?, failed_login_attempts = 0, last_failed_login_at = NULL, locked_until = NULL, token_version = ?, updated_at = ?
+           SET password_hash = ?, password_updated_at = ?, must_change_password = 0, failed_login_attempts = 0, last_failed_login_at = NULL, locked_until = NULL, token_version = ?, updated_at = ?
            WHERE uid = ?`
         )
         .run(newHash, now, nextVersion, now, account.uid);
@@ -1429,7 +1452,7 @@ export function createServerApp(options?: { dbPath?: string }) {
         store.db
           .prepare(
             `UPDATE auth_accounts
-             SET password_hash = ?, password_updated_at = ?, failed_login_attempts = 0, last_failed_login_at = NULL, locked_until = NULL, token_version = token_version + 1, updated_at = ?
+             SET password_hash = ?, password_updated_at = ?, must_change_password = 0, failed_login_attempts = 0, last_failed_login_at = NULL, locked_until = NULL, token_version = token_version + 1, updated_at = ?
              WHERE uid = ?`
           )
           .run(newHash, now, now, account.uid);
@@ -1919,22 +1942,36 @@ export function createServerApp(options?: { dbPath?: string }) {
     try {
       const {
         studentName,
+        guardianName,
         phone,
         countryCode = '+91',
         email,
         program,
         board,
+        otherBoard,
+        district,
+        state,
+        city,
+        country,
+        subjects,
         message,
         branchName,
         studyMode = 'Offline Classroom',
         idempotencyKey,
       } = req.body as {
         studentName?: string;
+        guardianName?: string;
         phone?: string;
         countryCode?: string;
         email?: string;
         program?: string;
         board?: string;
+        otherBoard?: string;
+        district?: string;
+        state?: string;
+        city?: string;
+        country?: string;
+        subjects?: string[];
         message?: string;
         branchName?: string;
         studyMode?: 'Offline Classroom' | 'Online / International';
@@ -1954,8 +1991,21 @@ export function createServerApp(options?: { dbPath?: string }) {
 
       const branchId = toSafeBranch(branchName);
       const cleanName = studentName.trim().slice(0, 120);
+      const cleanGuardian = guardianName?.trim() ? guardianName.trim().slice(0, 120) : null;
       const cleanProgram = String(program || 'Classes 4–10 Foundation Program').slice(0, 120);
-      const cleanBoard = board?.trim() ? board.trim().slice(0, 40) : null;
+      const resolvedBoard =
+        board?.trim() === 'Other' && otherBoard?.trim()
+          ? otherBoard.trim()
+          : board?.trim() || '';
+      const cleanBoard = resolvedBoard ? resolvedBoard.slice(0, 60) : null;
+      const cleanDistrict = district?.trim() ? district.trim().slice(0, 80) : null;
+      const cleanState = state?.trim() ? state.trim().slice(0, 80) : null;
+      const cleanCity = city?.trim() ? city.trim().slice(0, 80) : null;
+      const cleanCountry = country?.trim() ? country.trim().slice(0, 80) : null;
+      const cleanSubjects = Array.isArray(subjects)
+        ? subjects.map((s) => String(s).trim()).filter(Boolean).slice(0, 15)
+        : [];
+      const subjectsJson = JSON.stringify(cleanSubjects);
       const cleanMessage = message?.trim() ? message.trim().slice(0, 600) : null;
       const cleanBranchName = String(branchName || 'Sobhan Branch').slice(0, 120);
       const cleanEmail = email?.trim() ? email.trim().toLowerCase().slice(0, 160) : null;
@@ -1971,9 +2021,28 @@ export function createServerApp(options?: { dbPath?: string }) {
         return res.status(200).json({
           enquiryId: existing.enquiry_id,
           deduplicated: true,
+          duplicateDetected: true,
           admissionStatus: 'New Enquiry',
         });
       }
+
+      const dupRow = store.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM public_enquiries
+           WHERE (phone_e164 IS NOT NULL AND phone_e164 = ?)
+              OR (email IS NOT NULL AND LOWER(email) = ?)`
+        )
+        .get(e164Phone || '', cleanEmail || '') as { cnt: number };
+      const dupStudentRow = store.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM students
+           WHERE COALESCE(archived, 0) = 0
+             AND ((phone_e164 IS NOT NULL AND phone_e164 = ?)
+               OR (email IS NOT NULL AND LOWER(email) = ?))`
+        )
+        .get(e164Phone || '', cleanEmail || '') as { cnt: number };
+      const existingEnquiryCount = Number(dupRow?.cnt || 0) + Number(dupStudentRow?.cnt || 0);
+      const duplicateDetected = existingEnquiryCount > 0;
 
       const enquiryId = store.generateId('enq');
       const applicationId = store.generateId('app');
@@ -1984,44 +2053,63 @@ export function createServerApp(options?: { dbPath?: string }) {
         store.db
           .prepare(
             `INSERT INTO public_enquiries (
-              enquiry_id, idempotency_key, student_name, phone_e164, phone_raw, country_code,
-              email, program, board, message, branch_name, branch_id, study_mode, admission_status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'New Enquiry', ?)`
+              enquiry_id, idempotency_key, student_name, guardian_name, phone_e164, phone_raw, country_code,
+              email, program, board, district, state, city, country, subjects_json,
+              message, branch_name, branch_id, study_mode, admission_status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'New Enquiry', ?, ?)`
           )
           .run(
             enquiryId,
             derivedKey,
             cleanName,
+            cleanGuardian,
             e164Phone,
             phone.trim().slice(0, 32),
             countryCode,
             cleanEmail,
             cleanProgram,
             cleanBoard,
+            cleanDistrict,
+            cleanState,
+            cleanCity,
+            cleanCountry,
+            subjectsJson,
             cleanMessage,
             cleanBranchName,
             branchId,
             studyMode === 'Online / International' ? 'Online / International' : 'Offline Classroom',
+            now,
             now
           );
 
         store.db
           .prepare(
             `INSERT INTO admission_applications (
-              application_id, student_id, uid, full_name, phone_e164, country_code, email,
-              class_id, subject, board, message, branch_id, academic_session, learning_mode, registration_method,
+              application_id, student_id, uid, full_name, guardian_name, phone_e164, country_code, email,
+              class_id, subject, board, district, state, city, country, subjects_json,
+              message, branch_id, academic_session, learning_mode, registration_method,
               phone_verified, email_verified, admission_status, notes, created_at, updated_at
-            ) VALUES (?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, '2026-27', ?, 'public_enquiry', 0, 0, 'New Enquiry', ?, ?, ?)`
+            ) VALUES (?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '2026-27', ?, 'public_enquiry', 0, 0, 'New Enquiry', ?, ?, ?)`
           )
           .run(
             applicationId,
             cleanName,
+            cleanGuardian,
             e164Phone,
             countryCode,
             cleanEmail,
             cleanProgram,
-            cleanBoard ? `${cleanProgram} (${cleanBoard})` : cleanProgram,
+            cleanSubjects.length
+              ? cleanSubjects.join(', ').slice(0, 120)
+              : cleanBoard
+              ? `${cleanProgram} (${cleanBoard})`
+              : cleanProgram,
             cleanBoard,
+            cleanDistrict,
+            cleanState,
+            cleanCity,
+            cleanCountry,
+            subjectsJson,
             cleanMessage,
             branchId,
             studyMode,
@@ -2037,7 +2125,7 @@ export function createServerApp(options?: { dbPath?: string }) {
 
       const emailAlertStatus = await sendAdminAlertEmail({
         subject: `[ERI] New Admission Enquiry: ${cleanName} (${cleanBranchName})`,
-        text: `Enquiry from ${cleanName}\nPhone: ${e164Phone}\nProgram: ${cleanProgram}${cleanBoard ? `\nBoard: ${cleanBoard}` : ''}\nBranch: ${cleanBranchName}\nStudy Mode: ${studyMode}${cleanMessage ? `\nMessage: ${cleanMessage}` : ''}\nStatus: New Enquiry`,
+        text: `Enquiry from ${cleanName}${cleanGuardian ? ` (Guardian: ${cleanGuardian})` : ''}\nPhone: ${e164Phone}\nProgram: ${cleanProgram}${cleanBoard ? `\nBoard: ${cleanBoard}` : ''}${cleanSubjects.length ? `\nSubjects: ${cleanSubjects.join(', ')}` : ''}\nBranch: ${cleanBranchName}\nStudy Mode: ${studyMode}${duplicateDetected ? '\nNote: Duplicate contact detected in records.' : ''}${cleanMessage ? `\nMessage: ${cleanMessage}` : ''}\nStatus: New Enquiry`,
       });
 
       const notif = store.createNotificationIdempotent({
@@ -2050,7 +2138,7 @@ export function createServerApp(options?: { dbPath?: string }) {
         registrationType: 'Public Website Enquiry',
         selectedCourse: cleanBoard ? `${cleanProgram} • ${cleanBoard}` : cleanProgram,
         branchId,
-        verificationStatus: 'Enquiry Only (Unverified)',
+        verificationStatus: duplicateDetected ? 'Duplicate Contact Flagged' : 'Enquiry Only (Unverified)',
         admissionStatus: 'New Enquiry',
         applicationId,
         emailAlertStatus,
@@ -2060,6 +2148,8 @@ export function createServerApp(options?: { dbPath?: string }) {
         enquiryId,
         applicationId,
         notificationId: notif.notification.notification_id,
+        duplicateDetected,
+        existingEnquiryCount,
         admissionStatus: 'New Enquiry',
       });
     } catch (err) {
@@ -2068,8 +2158,13 @@ export function createServerApp(options?: { dbPath?: string }) {
   });
 
   // ADMIN NOTIFICATION CENTER
-  app.get('/api/admin/notifications', requireAdmin, (req: AuthedRequest, res) => {
-    const scope = req.authCtx!.branchScope === 'none' ? 'all' : req.authCtx!.branchScope;
+  app.get('/api/admin/notifications', requireAdminOrManager, (req: AuthedRequest, res) => {
+    const scope =
+      req.authCtx!.role === 'branch_manager'
+        ? req.authCtx!.branchId
+        : req.authCtx!.branchScope === 'none'
+        ? 'all'
+        : req.authCtx!.branchScope;
     const notifications = store.listNotifications(scope);
     const admissions = store.listAdmissions(scope);
     const unreadCount = notifications.filter((n) => !n.read).length;
@@ -2099,7 +2194,7 @@ export function createServerApp(options?: { dbPath?: string }) {
     });
   });
 
-  app.patch('/api/admin/notifications/:id/read', requireAdmin, (req: AuthedRequest, res) => {
+  app.patch('/api/admin/notifications/:id/read', requireAdminOrManager, (req: AuthedRequest, res) => {
     const { id } = req.params;
     const readFlag = req.body?.read === false ? 0 : 1;
     const existing = store.db
@@ -2108,7 +2203,7 @@ export function createServerApp(options?: { dbPath?: string }) {
     if (!existing) {
       return res.status(404).json({ error: 'Notification not found.' });
     }
-    const scope = req.authCtx!.branchScope;
+    const scope = req.authCtx!.role === 'branch_manager' ? req.authCtx!.branchId : req.authCtx!.branchScope;
     if (scope !== 'all' && scope !== 'none' && existing.branch_id !== scope) {
       return res.status(403).json({ error: 'Cross-branch notification access denied.' });
     }
@@ -2127,8 +2222,13 @@ export function createServerApp(options?: { dbPath?: string }) {
   });
 
   // ADMIN ADMISSION MANAGEMENT
-  app.get('/api/admin/admissions', requireAdmin, (req: AuthedRequest, res) => {
-    const scope = req.authCtx!.branchScope === 'none' ? 'all' : req.authCtx!.branchScope;
+  app.get('/api/admin/admissions', requireAdminOrManager, (req: AuthedRequest, res) => {
+    const scope =
+      req.authCtx!.role === 'branch_manager'
+        ? req.authCtx!.branchId
+        : req.authCtx!.branchScope === 'none'
+        ? 'all'
+        : req.authCtx!.branchScope;
     const statusFilter = typeof req.query.status === 'string' ? req.query.status : undefined;
     return res.json({
       applications: store.listAdmissions(scope, statusFilter),
@@ -2163,12 +2263,15 @@ export function createServerApp(options?: { dbPath?: string }) {
     if (!appRow) {
       return res.status(404).json({ error: 'Admission application not found.' });
     }
-    const scope = req.authCtx!.branchScope;
+    const scope = req.authCtx!.role === 'branch_manager' ? req.authCtx!.branchId : req.authCtx!.branchScope;
     if (scope !== 'all' && scope !== 'none' && appRow.branch_id !== scope) {
       return res.status(403).json({ error: 'Cross-branch admission modification denied.' });
     }
 
     const nextBranch = req.body?.branchId ? toSafeBranch(req.body.branchId) : appRow.branch_id;
+    if (req.authCtx!.role === 'branch_manager' && nextBranch !== req.authCtx!.branchId) {
+      return res.status(403).json({ error: 'Branch managers cannot transfer admissions to another branch.' });
+    }
     const nextClass = String(req.body?.classId || appRow.class_id || 'Class 12').slice(0, 40);
     const nextBatch = String(req.body?.batchId || appRow.batch_id || 'Bio-A').slice(0, 64);
     const nextSession = String(req.body?.academicSession || appRow.academic_session || '2026-27').slice(0, 32);
@@ -2273,9 +2376,9 @@ export function createServerApp(options?: { dbPath?: string }) {
     });
   };
 
-  app.post('/api/admin/admissions/:id/approve', requireAdmin, handleApproveAdmission);
+  app.post('/api/admin/admissions/:id/approve', requireAdminOrManager, handleApproveAdmission);
 
-  app.post('/api/admin/admissions/:id/reject', requireAdmin, (req: AuthedRequest, res) => {
+  app.post('/api/admin/admissions/:id/reject', requireAdminOrManager, (req: AuthedRequest, res) => {
     const { id } = req.params;
     const reason = String(req.body?.reason || 'Rejected by administrator').slice(0, 300);
     const appRow = store.db
@@ -2284,7 +2387,7 @@ export function createServerApp(options?: { dbPath?: string }) {
     if (!appRow) {
       return res.status(404).json({ error: 'Admission application not found.' });
     }
-    const scope = req.authCtx!.branchScope;
+    const scope = req.authCtx!.role === 'branch_manager' ? req.authCtx!.branchId : req.authCtx!.branchScope;
     if (scope !== 'all' && scope !== 'none' && appRow.branch_id !== scope) {
       return res.status(403).json({ error: 'Cross-branch admission access denied.' });
     }
@@ -2321,39 +2424,605 @@ export function createServerApp(options?: { dbPath?: string }) {
     return res.json({ rejected: true, admissionStatus: 'Rejected' });
   });
 
-  app.post('/api/admin/admissions/:id/convert', requireAdmin, handleApproveAdmission);
+  app.post('/api/admin/admissions/:id/convert', requireAdminOrManager, handleApproveAdmission);
 
-  app.get('/api/admin/students', requireAdmin, (req: AuthedRequest, res) => {
-    const scope = req.authCtx!.branchScope === 'none' ? 'all' : req.authCtx!.branchScope;
-    return res.json({ students: store.listStudents(scope) });
+  // ENQUIRY CRM MANAGEMENT
+  app.get('/api/admin/enquiries', requireAdminOrManager, (req: AuthedRequest, res) => {
+    const scope =
+      req.authCtx!.role === 'branch_manager'
+        ? req.authCtx!.branchId
+        : req.authCtx!.branchScope === 'none'
+        ? 'all'
+        : req.authCtx!.branchScope;
+    const statusFilter = typeof req.query.status === 'string' ? req.query.status : undefined;
+    return res.json({ enquiries: store.listEnquiries(scope, statusFilter) });
   });
 
-  app.patch('/api/admin/students/:id', requireAdmin, (req: AuthedRequest, res) => {
+  app.patch('/api/admin/enquiries/:id', requireAdminOrManager, (req: AuthedRequest, res) => {
+    const { id } = req.params;
+    const row = store.db
+      .prepare('SELECT * FROM public_enquiries WHERE enquiry_id = ?')
+      .get(id) as { enquiry_id: string; branch_id: ServerBranchId } | undefined;
+    if (!row) {
+      return res.status(404).json({ error: 'Enquiry not found.' });
+    }
+    const scope = req.authCtx!.role === 'branch_manager' ? req.authCtx!.branchId : req.authCtx!.branchScope;
+    if (scope !== 'all' && scope !== 'none' && row.branch_id !== scope) {
+      return res.status(403).json({ error: 'Cross-branch enquiry access denied.' });
+    }
+
+    const { admissionStatus, followUpDate, followUpNotes, assignedToUid, branchId } = req.body as {
+      admissionStatus?: string;
+      followUpDate?: string | null;
+      followUpNotes?: string | null;
+      assignedToUid?: string | null;
+      branchId?: string;
+    };
+
+    const allowedStatuses = new Set([
+      'New',
+      'New Enquiry',
+      'Contacted',
+      'Follow-up',
+      'Admission confirmed',
+      'Not interested',
+      'Rejected',
+    ]);
+    const nextStatus = admissionStatus && allowedStatuses.has(admissionStatus) ? admissionStatus : undefined;
+    const nextBranch = branchId ? toSafeBranch(branchId) : row.branch_id;
+    if (req.authCtx!.role === 'branch_manager' && nextBranch !== req.authCtx!.branchId) {
+      return res.status(403).json({ error: 'Branch managers cannot transfer enquiries to another branch.' });
+    }
+    const now = store.nowIso();
+
+    store.db
+      .prepare(
+        `UPDATE public_enquiries
+         SET admission_status = COALESCE(?, admission_status),
+             follow_up_date = ?,
+             follow_up_notes = ?,
+             assigned_to_uid = ?,
+             branch_id = ?,
+             updated_at = ?
+         WHERE enquiry_id = ?`
+      )
+      .run(
+        nextStatus ?? null,
+        followUpDate === undefined ? null : followUpDate ? String(followUpDate).slice(0, 40) : null,
+        followUpNotes === undefined ? null : followUpNotes ? String(followUpNotes).slice(0, 600) : null,
+        assignedToUid === undefined ? null : assignedToUid ? String(assignedToUid).slice(0, 80) : null,
+        nextBranch,
+        now,
+        id
+      );
+
+    store.writeAuditLog({
+      actorUid: req.authCtx!.uid,
+      actorRole: req.authCtx!.role,
+      action: 'ENQUIRY_CRM_UPDATED',
+      targetPath: `publicEnquiries/${id}`,
+      branchId: nextBranch,
+      details: JSON.stringify({ admissionStatus: nextStatus, followUpDate }),
+    });
+
+    return res.json({ updated: true, enquiryId: id, admissionStatus: nextStatus });
+  });
+
+  app.delete('/api/admin/enquiries/:id', requireAdminOrManager, (req: AuthedRequest, res) => {
+    const { id } = req.params;
+    const row = store.db
+      .prepare('SELECT enquiry_id, branch_id, student_name FROM public_enquiries WHERE enquiry_id = ?')
+      .get(id) as { enquiry_id: string; branch_id: ServerBranchId; student_name: string } | undefined;
+    if (!row) {
+      return res.status(404).json({ error: 'Enquiry not found.' });
+    }
+    const scope = req.authCtx!.role === 'branch_manager' ? req.authCtx!.branchId : req.authCtx!.branchScope;
+    if (scope !== 'all' && scope !== 'none' && row.branch_id !== scope) {
+      return res.status(403).json({ error: 'Cross-branch enquiry deletion denied.' });
+    }
+    store.db.prepare('DELETE FROM public_enquiries WHERE enquiry_id = ?').run(id);
+    store.writeAuditLog({
+      actorUid: req.authCtx!.uid,
+      actorRole: req.authCtx!.role,
+      action: 'ENQUIRY_DELETED',
+      targetPath: `publicEnquiries/${id}`,
+      branchId: row.branch_id,
+      details: `Deleted enquiry for ${row.student_name}`,
+    });
+    return res.json({ deleted: true, enquiryId: id });
+  });
+
+  app.post('/api/admin/enquiries/:id/convert', requireAdminOrManager, (req: AuthedRequest, res) => {
+    const { id } = req.params;
+    const enq = store.db
+      .prepare('SELECT * FROM public_enquiries WHERE enquiry_id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    if (!enq) {
+      return res.status(404).json({ error: 'Enquiry not found.' });
+    }
+    const enqBranch = String(enq.branch_id) as ServerBranchId;
+    const scope = req.authCtx!.role === 'branch_manager' ? req.authCtx!.branchId : req.authCtx!.branchScope;
+    if (scope !== 'all' && scope !== 'none' && enqBranch !== scope) {
+      return res.status(403).json({ error: 'Cross-branch enquiry conversion denied.' });
+    }
+
+    const body = (req.body || {}) as {
+      branchId?: string;
+      classId?: string;
+      batchId?: string;
+      academicSession?: string;
+      board?: string;
+    };
+    const nextBranch = body.branchId ? toSafeBranch(body.branchId) : enqBranch;
+    if (req.authCtx!.role === 'branch_manager' && nextBranch !== req.authCtx!.branchId) {
+      return res.status(403).json({ error: 'Branch managers cannot transfer converted students to another branch.' });
+    }
+    const nextClass = String(body.classId || enq.program || 'Class 10').slice(0, 40);
+    const nextBatch = String(body.batchId || 'Alpha-A').slice(0, 64);
+    const nextSession = String(body.academicSession || '2026-27').slice(0, 32);
+    const nextBoard = String(body.board || enq.board || (nextBranch === 'online-global' ? 'IGCSE' : 'CBSE')).slice(0, 60);
+    const studentId = enq.converted_student_id ? String(enq.converted_student_id) : store.generateStudentId();
+    const now = store.nowIso();
+
+    let batchCapacityWarning: string | null = null;
+    const batchMatch = store.db
+      .prepare('SELECT batch_id, capacity FROM batches WHERE name = ? AND branch_id = ? AND COALESCE(archived, 0) = 0')
+      .get(nextBatch, nextBranch) as { batch_id: string; capacity: number } | undefined;
+    if (batchMatch) {
+      const cntRow = store.db
+        .prepare("SELECT COUNT(*) AS cnt FROM students WHERE batch_id = ? AND branch_id = ? AND COALESCE(archived, 0) = 0 AND admission_status != 'Rejected'")
+        .get(nextBatch, nextBranch) as { cnt: number };
+      if (Number(cntRow?.cnt || 0) >= Number(batchMatch.capacity || 40)) {
+        batchCapacityWarning = `Batch "${nextBatch}" has reached its configured capacity of ${batchMatch.capacity} seats.`;
+      }
+    }
+
+    const existingStu = store.db.prepare('SELECT student_id FROM students WHERE student_id = ?').get(studentId);
+    store.db.exec('BEGIN');
+    try {
+      if (!existingStu) {
+        store.db
+          .prepare(
+            `INSERT INTO students (
+              student_id, uid, roll_no, full_name, phone_e164, country_code, email, guardian_name,
+              class_id, subject, board, district, state, city, country, subjects_json,
+              branch_id, batch_id, academic_session, curriculum,
+              registration_method, phone_verified, email_verified, admission_status, account_status, created_at, updated_at
+            ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'enquiry_conversion', 0, 0, 'Admitted', 'active', ?, ?)`
+          )
+          .run(
+            studentId,
+            studentId,
+            String(enq.student_name),
+            enq.phone_e164 ? String(enq.phone_e164) : null,
+            enq.country_code ? String(enq.country_code) : '+91',
+            enq.email ? String(enq.email) : null,
+            enq.guardian_name ? String(enq.guardian_name) : 'Parent / Guardian',
+            nextClass,
+            nextBoard,
+            nextBoard,
+            enq.district ? String(enq.district) : null,
+            enq.state ? String(enq.state) : null,
+            enq.city ? String(enq.city) : null,
+            enq.country ? String(enq.country) : 'India',
+            String(enq.subjects_json || '[]'),
+            nextBranch,
+            nextBatch,
+            nextSession,
+            nextBranch === 'online-global' ? 'igcse' : 'cbse',
+            now,
+            now
+          );
+      }
+
+      store.db
+        .prepare(
+          `UPDATE public_enquiries
+           SET admission_status = 'Admission confirmed', converted_student_id = ?, branch_id = ?, updated_at = ?
+           WHERE enquiry_id = ?`
+        )
+        .run(studentId, nextBranch, now, id);
+
+      store.db
+        .prepare(
+          `UPDATE admission_applications
+           SET student_id = ?, branch_id = ?, class_id = ?, batch_id = ?, academic_session = ?,
+               admission_status = 'Admitted', updated_at = ?
+           WHERE full_name = ? AND phone_e164 IS ? AND admission_status = 'New Enquiry'`
+        )
+        .run(
+          studentId,
+          nextBranch,
+          nextClass,
+          nextBatch,
+          nextSession,
+          now,
+          String(enq.student_name),
+          enq.phone_e164 ? String(enq.phone_e164) : null
+        );
+      store.db.exec('COMMIT');
+    } catch (txErr) {
+      store.db.exec('ROLLBACK');
+      throw txErr;
+    }
+
+    store.writeAuditLog({
+      actorUid: req.authCtx!.uid,
+      actorRole: req.authCtx!.role,
+      action: 'ENQUIRY_CONVERTED_TO_ADMISSION',
+      targetPath: `publicEnquiries/${id}`,
+      branchId: nextBranch,
+      details: `Converted enquiry ${id} to student ${studentId} (${nextClass} / ${nextBatch}).`,
+    });
+
+    return res.status(201).json({
+      converted: true,
+      enquiryId: id,
+      studentId,
+      admissionStatus: 'Admission confirmed',
+      branchId: nextBranch,
+      classId: nextClass,
+      batchId: nextBatch,
+      batchCapacityWarning,
+    });
+  });
+
+  app.get('/api/admin/students', requireAdminOrManager, (req: AuthedRequest, res) => {
+    const scope =
+      req.authCtx!.role === 'branch_manager'
+        ? req.authCtx!.branchId
+        : req.authCtx!.branchScope === 'none'
+        ? 'all'
+        : req.authCtx!.branchScope;
+    const includeArchived = req.query.includeArchived === 'true';
+    return res.json({ students: store.listStudents(scope, includeArchived) });
+  });
+
+  app.post('/api/admin/students', requireAdminOrManager, async (req: AuthedRequest, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      if ('password' in body || 'initialPassword' in body || 'temporaryPassword' in body) {
+        return res.status(400).json({
+          error:
+            'Administrators cannot choose or supply student passwords. A one-time CSPRNG temporary password requiring immediate change on first sign-in will be generated.',
+        });
+      }
+
+      const fullName = String(body.fullName || '').trim();
+      const guardianName = String(body.guardianName || 'Parent / Guardian').trim().slice(0, 120);
+      const emailRaw = body.email ? String(body.email).trim().toLowerCase() : '';
+      const phoneRaw = body.phoneNumber ? String(body.phoneNumber).trim() : '';
+      const countryCode = String(body.countryCode || '+91');
+      const requestedBranch = toSafeBranch(body.branchId ? String(body.branchId) : req.authCtx!.branchId);
+      const branchId = req.authCtx!.role === 'branch_manager' ? req.authCtx!.branchId : requestedBranch;
+      const classId = String(body.classId || 'Class 10').trim().slice(0, 40);
+      const batchId = String(body.batchId || 'Alpha-A').trim().slice(0, 64);
+      const academicSession = String(body.academicSession || '2026-27').trim().slice(0, 32);
+      const board = String(body.board || (branchId === 'online-global' ? 'IGCSE' : 'CBSE')).trim().slice(0, 60);
+      const curriculum = String(body.curriculum || (branchId === 'online-global' ? 'igcse' : 'cbse')).toLowerCase() === 'igcse' ? 'igcse' : 'cbse';
+      const district = body.district ? String(body.district).trim().slice(0, 80) : null;
+      const state = body.state ? String(body.state).trim().slice(0, 80) : null;
+      const city = body.city ? String(body.city).trim().slice(0, 80) : null;
+      const country = body.country ? String(body.country).trim().slice(0, 80) : 'India';
+      const subjects = Array.isArray(body.subjects)
+        ? body.subjects.map((s) => String(s).trim()).filter(Boolean).slice(0, 15)
+        : [];
+      const feePlanId = body.feePlanId ? String(body.feePlanId).trim().slice(0, 80) : null;
+      const requestedBase = body.feeAmount !== undefined ? Math.max(0, Math.round(Number(body.feeAmount) || 0)) : null;
+      const discountAmount = Math.max(0, Math.round(Number(body.discountAmount || 0) || 0));
+      const discountReason = body.discountReason ? String(body.discountReason).trim().slice(0, 160) : null;
+      const initialPaid = Math.max(0, Math.round(Number(body.paidAmount || 0) || 0));
+
+      if (!fullName) {
+        return res.status(400).json({ error: 'Student full name is required.' });
+      }
+      if (!emailRaw && !phoneRaw) {
+        return res.status(400).json({ error: 'Provide either a student/parent mobile number or email address.' });
+      }
+      if (emailRaw && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailRaw)) {
+        return res.status(400).json({ error: 'Enter a valid email address.' });
+      }
+
+      let normalizedPhone: { e164: string; countryCode: string } | null = null;
+      if (phoneRaw) {
+        const norm = normalizePhoneNumber(countryCode, phoneRaw);
+        normalizedPhone = { e164: norm.e164, countryCode: norm.countryCode };
+      }
+      if (emailRaw && store.getAccountByEmail(emailRaw)) {
+        return res.status(409).json({ error: 'An account with this email already exists.' });
+      }
+      if (normalizedPhone && store.getAccountByPhone(normalizedPhone.e164)) {
+        return res.status(409).json({ error: 'An account with this mobile number already exists.' });
+      }
+
+      let batchCapacityWarning: string | null = null;
+      const batchMatch = store.db
+        .prepare('SELECT capacity FROM batches WHERE name = ? AND branch_id = ? AND COALESCE(archived, 0) = 0')
+        .get(batchId, branchId) as { capacity: number } | undefined;
+      if (batchMatch) {
+        const cntRow = store.db
+          .prepare("SELECT COUNT(*) AS cnt FROM students WHERE batch_id = ? AND branch_id = ? AND COALESCE(archived, 0) = 0 AND admission_status != 'Rejected'")
+          .get(batchId, branchId) as { cnt: number };
+        if (Number(cntRow?.cnt || 0) >= Number(batchMatch.capacity || 40)) {
+          batchCapacityWarning = `Batch "${batchId}" has reached capacity (${batchMatch.capacity} seats).`;
+        }
+      }
+
+      let resolvedFeeAmount = requestedBase ?? 2500;
+      if (feePlanId && requestedBase === null) {
+        const planRow = store.db.prepare('SELECT amount FROM fee_plans WHERE plan_id = ?').get(feePlanId) as
+          | { amount: number }
+          | undefined;
+        if (planRow) resolvedFeeAmount = Number(planRow.amount || 2500);
+      }
+      const netFee = Math.max(0, resolvedFeeAmount - discountAmount);
+      const clampedPaid = Math.min(netFee, initialPaid);
+      const dueFee = Math.max(0, netFee - clampedPaid);
+      const feeStatus: 'Paid' | 'Partial' | 'Unpaid' =
+        dueFee === 0 ? 'Paid' : clampedPaid > 0 ? 'Partial' : 'Unpaid';
+
+      const studentId = store.generateStudentId();
+      const uid = store.generateId('stu_u');
+      const applicationId = store.generateId('app');
+      const ephemeralTempPassword = `Eri!${crypto.randomBytes(4).toString('hex')}9`;
+      const passwordHash = await hashPassword(ephemeralTempPassword);
+      const now = store.nowIso();
+      const subjectDisplay = subjects.length ? subjects.join(', ').slice(0, 120) : board;
+
+      store.db.exec('BEGIN');
+      try {
+        store.db
+          .prepare(
+            `INSERT INTO auth_accounts (
+              uid, student_id, full_name, phone_e164, country_code, email, password_hash,
+              role, permissions_json, branch_id, branch_scope, curriculum, class_id, subject, batch_id,
+              academic_session, learning_mode, guardian_name, country, registration_method,
+              phone_verified, email_verified, admission_status, account_status, token_version,
+              must_change_password, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'student', ?, ?, 'none', ?, ?, ?, ?, ?, ?, ?, ?, 'admin_manual_onboarding', ?, ?, 'Admitted', 'active', 1, 1, ?, ?)`
+          )
+          .run(
+            uid,
+            studentId,
+            fullName.slice(0, 120),
+            normalizedPhone?.e164 ?? null,
+            normalizedPhone?.countryCode ?? countryCode,
+            emailRaw || null,
+            passwordHash,
+            JSON.stringify(getDefaultPermissionsForRole('student')),
+            branchId,
+            curriculum,
+            classId,
+            subjectDisplay,
+            batchId,
+            academicSession,
+            branchId === 'online-global' ? 'Online / International' : 'Offline Classroom',
+            guardianName,
+            country,
+            normalizedPhone ? 1 : 0,
+            emailRaw ? 1 : 0,
+            now,
+            now
+          );
+
+        store.db
+          .prepare(
+            `INSERT INTO students (
+              student_id, uid, roll_no, full_name, phone_e164, country_code, email, guardian_name,
+              class_id, subject, board, district, state, city, country, subjects_json,
+              fee_plan_id, discount_amount, discount_reason, branch_id, batch_id, academic_session, curriculum,
+              registration_method, phone_verified, email_verified, admission_status, account_status,
+              fee_status, fee_amount, fee_paid, fee_due, archived, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'admin_manual_onboarding', ?, ?, 'Admitted', 'active', ?, ?, ?, ?, 0, ?, ?)`
+          )
+          .run(
+            studentId,
+            uid,
+            studentId,
+            fullName.slice(0, 120),
+            normalizedPhone?.e164 ?? null,
+            normalizedPhone?.countryCode ?? countryCode,
+            emailRaw || null,
+            guardianName,
+            classId,
+            subjectDisplay,
+            board,
+            district,
+            state,
+            city,
+            country,
+            JSON.stringify(subjects),
+            feePlanId,
+            discountAmount,
+            discountReason,
+            branchId,
+            batchId,
+            academicSession,
+            curriculum,
+            normalizedPhone ? 1 : 0,
+            emailRaw ? 1 : 0,
+            feeStatus,
+            netFee,
+            clampedPaid,
+            dueFee,
+            now,
+            now
+          );
+
+        store.db
+          .prepare(
+            `INSERT INTO admission_applications (
+              application_id, student_id, uid, full_name, phone_e164, country_code, email, guardian_name,
+              class_id, subject, board, district, state, city, country, subjects_json,
+              branch_id, batch_id, academic_session, learning_mode, registration_method,
+              phone_verified, email_verified, admission_status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'admin_manual_onboarding', ?, ?, 'Admitted', ?, ?)`
+          )
+          .run(
+            applicationId,
+            studentId,
+            uid,
+            fullName.slice(0, 120),
+            normalizedPhone?.e164 ?? null,
+            normalizedPhone?.countryCode ?? countryCode,
+            emailRaw || null,
+            guardianName,
+            classId,
+            subjectDisplay,
+            board,
+            district,
+            state,
+            city,
+            country,
+            JSON.stringify(subjects),
+            branchId,
+            batchId,
+            academicSession,
+            branchId === 'online-global' ? 'Online / International' : 'Offline Classroom',
+            normalizedPhone ? 1 : 0,
+            emailRaw ? 1 : 0,
+            now,
+            now
+          );
+
+        if (resolvedFeeAmount > 0 || clampedPaid > 0) {
+          const ledgerId = store.generateId('fee');
+          const receiptNo = clampedPaid > 0 ? `#ERI-${new Date().getFullYear()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}` : null;
+          store.db
+            .prepare(
+              `INSERT INTO fee_ledger (
+                ledger_id, student_id, student_uid, branch_id, plan_id, billing_label,
+                base_amount, discount_amount, net_amount, paid_amount, due_amount, status,
+                payment_method, receipt_no, verified_by_uid, paid_at, notes, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            )
+            .run(
+              ledgerId,
+              studentId,
+              uid,
+              branchId,
+              feePlanId,
+              `Admission Tuition (${academicSession})`,
+              resolvedFeeAmount,
+              discountAmount,
+              netFee,
+              clampedPaid,
+              dueFee,
+              feeStatus,
+              clampedPaid > 0 ? 'Cash / Counter' : null,
+              receiptNo,
+              req.authCtx!.uid,
+              clampedPaid > 0 ? now : null,
+              discountReason || null,
+              now,
+              now
+            );
+        }
+        store.db.exec('COMMIT');
+      } catch (txErr) {
+        store.db.exec('ROLLBACK');
+        throw txErr;
+      }
+
+      store.writeAuditLog({
+        actorUid: req.authCtx!.uid,
+        actorRole: req.authCtx!.role,
+        action: 'STUDENT_MANUALLY_ONBOARDED',
+        targetPath: `students/${studentId}`,
+        branchId,
+        details: `Onboarded ${fullName.slice(0, 80)} (${classId} / ${batchId}) with mustChangePassword=1.`,
+      });
+
+      const createdStudent = store.db.prepare('SELECT * FROM students WHERE student_id = ?').get(studentId);
+      return res.status(201).json({
+        created: true,
+        studentId,
+        uid,
+        student: createdStudent,
+        temporaryPassword: ephemeralTempPassword,
+        mustChangePassword: true,
+        batchCapacityWarning,
+      });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to create student.' });
+    }
+  });
+
+  app.patch('/api/admin/students/:id', requireAdminOrManager, (req: AuthedRequest, res) => {
     const { id } = req.params;
     const stu = store.db.prepare('SELECT * FROM students WHERE student_id = ?').get(id) as
-      | { student_id: string; uid: string | null; branch_id: ServerBranchId }
+      | { student_id: string; uid: string | null; branch_id: ServerBranchId; batch_id: string; archived?: number }
       | undefined;
     if (!stu) {
       return res.status(404).json({ error: 'Student record not found.' });
     }
-    const scope = req.authCtx!.branchScope;
+    const scope = req.authCtx!.role === 'branch_manager' ? req.authCtx!.branchId : req.authCtx!.branchScope;
     if (scope !== 'all' && scope !== 'none' && stu.branch_id !== scope) {
       return res.status(403).json({ error: 'Cross-branch student modification denied.' });
     }
 
-    const { branchId, classId, batchId, academicSession, admissionStatus, accountStatus } = req.body as {
+    const {
+      branchId,
+      classId,
+      batchId,
+      academicSession,
+      admissionStatus,
+      accountStatus,
+      guardianName,
+      district,
+      state,
+      city,
+      country,
+      board,
+      subjects,
+      archived,
+    } = req.body as {
       branchId?: string;
       classId?: string;
       batchId?: string;
       academicSession?: string;
       admissionStatus?: AdmissionStatusValue;
       accountStatus?: 'active' | 'suspended';
+      guardianName?: string;
+      district?: string;
+      state?: string;
+      city?: string;
+      country?: string;
+      board?: string;
+      subjects?: string[];
+      archived?: boolean;
     };
 
     const nextBranch = branchId ? toSafeBranch(branchId) : stu.branch_id;
-    const nextAccountStatus = accountStatus === 'suspended' ? 'suspended' : 'active';
-    const nextAdmissionStatus: AdmissionStatusValue = admissionStatus || (nextAccountStatus === 'suspended' ? 'Inactive' : 'Admitted');
+    if (req.authCtx!.role === 'branch_manager' && nextBranch !== req.authCtx!.branchId) {
+      return res.status(403).json({ error: 'Branch managers cannot transfer students across branches.' });
+    }
+    const nextBatch = batchId ? batchId.slice(0, 64) : stu.batch_id;
+    const nextArchived = typeof archived === 'boolean' ? (archived ? 1 : 0) : Number(stu.archived || 0);
+    const nextAccountStatus =
+      nextArchived === 1 ? 'suspended' : accountStatus === 'suspended' ? 'suspended' : 'active';
+    const nextAdmissionStatus: AdmissionStatusValue =
+      admissionStatus || (nextAccountStatus === 'suspended' ? 'Inactive' : 'Admitted');
     const now = store.nowIso();
+
+    let batchCapacityWarning: string | null = null;
+    if (nextBatch !== stu.batch_id || nextBranch !== stu.branch_id) {
+      const batchMatch = store.db
+        .prepare('SELECT capacity FROM batches WHERE name = ? AND branch_id = ? AND COALESCE(archived, 0) = 0')
+        .get(nextBatch, nextBranch) as { capacity: number } | undefined;
+      if (batchMatch) {
+        const cntRow = store.db
+          .prepare("SELECT COUNT(*) AS cnt FROM students WHERE batch_id = ? AND branch_id = ? AND COALESCE(archived, 0) = 0 AND admission_status != 'Rejected' AND student_id != ?")
+          .get(nextBatch, nextBranch, id) as { cnt: number };
+        if (Number(cntRow?.cnt || 0) >= Number(batchMatch.capacity || 40)) {
+          batchCapacityWarning = `Batch "${nextBatch}" has reached its configured capacity (${batchMatch.capacity} seats).`;
+        }
+      }
+    }
+
+    const subjectsJson = Array.isArray(subjects)
+      ? JSON.stringify(subjects.map((s) => String(s).trim()).filter(Boolean).slice(0, 15))
+      : null;
 
     store.db
       .prepare(
@@ -2362,8 +3031,16 @@ export function createServerApp(options?: { dbPath?: string }) {
              class_id = COALESCE(?, class_id),
              batch_id = COALESCE(?, batch_id),
              academic_session = COALESCE(?, academic_session),
+             guardian_name = COALESCE(?, guardian_name),
+             district = COALESCE(?, district),
+             state = COALESCE(?, state),
+             city = COALESCE(?, city),
+             country = COALESCE(?, country),
+             board = COALESCE(?, board),
+             subjects_json = COALESCE(?, subjects_json),
              admission_status = ?,
              account_status = ?,
+             archived = ?,
              updated_at = ?
          WHERE student_id = ?`
       )
@@ -2372,8 +3049,16 @@ export function createServerApp(options?: { dbPath?: string }) {
         classId ? classId.slice(0, 40) : null,
         batchId ? batchId.slice(0, 64) : null,
         academicSession ? academicSession.slice(0, 32) : null,
+        guardianName ? guardianName.slice(0, 120) : null,
+        district ? district.slice(0, 80) : null,
+        state ? state.slice(0, 80) : null,
+        city ? city.slice(0, 80) : null,
+        country ? country.slice(0, 80) : null,
+        board ? board.slice(0, 60) : null,
+        subjectsJson,
         nextAdmissionStatus,
         nextAccountStatus,
+        nextArchived,
         now,
         id
       );
@@ -2409,37 +3094,714 @@ export function createServerApp(options?: { dbPath?: string }) {
     store.writeAuditLog({
       actorUid: req.authCtx!.uid,
       actorRole: req.authCtx!.role,
-      action: nextAccountStatus === 'suspended' ? 'STUDENT_DEACTIVATED' : 'STUDENT_PROFILE_UPDATED',
+      action: nextArchived ? 'STUDENT_ARCHIVED' : nextAccountStatus === 'suspended' ? 'STUDENT_DEACTIVATED' : 'STUDENT_PROFILE_UPDATED',
       targetPath: `students/${id}`,
       branchId: nextBranch,
-      details: JSON.stringify({ branchId: nextBranch, classId, batchId, admissionStatus: nextAdmissionStatus, accountStatus: nextAccountStatus }),
+      details: JSON.stringify({ branchId: nextBranch, classId, batchId: nextBatch, admissionStatus: nextAdmissionStatus, accountStatus: nextAccountStatus, archived: nextArchived }),
     });
 
-    return res.json({ updated: true, studentId: id, admissionStatus: nextAdmissionStatus, accountStatus: nextAccountStatus });
+    return res.json({ updated: true, studentId: id, admissionStatus: nextAdmissionStatus, accountStatus: nextAccountStatus, archived: Boolean(nextArchived), batchCapacityWarning });
   });
 
-  app.get('/api/admin/audit-logs', requireAdmin, (req: AuthedRequest, res) => {
-    const scope = req.authCtx!.branchScope === 'none' ? 'all' : req.authCtx!.branchScope;
+  app.delete('/api/admin/students/:id', requireAdminOrManager, (req: AuthedRequest, res) => {
+    const { id } = req.params;
+    const hardDelete = req.query.hard === 'true';
+    const stu = store.db
+      .prepare('SELECT student_id, uid, branch_id, full_name FROM students WHERE student_id = ?')
+      .get(id) as { student_id: string; uid: string | null; branch_id: ServerBranchId; full_name: string } | undefined;
+    if (!stu) {
+      return res.status(404).json({ error: 'Student record not found.' });
+    }
+    const scope = req.authCtx!.role === 'branch_manager' ? req.authCtx!.branchId : req.authCtx!.branchScope;
+    if (scope !== 'all' && scope !== 'none' && stu.branch_id !== scope) {
+      return res.status(403).json({ error: 'Cross-branch student deletion denied.' });
+    }
+    if (hardDelete && req.authCtx!.role !== 'admin') {
+      return res.status(403).json({ error: 'Permanent student deletion is restricted to Super Administrators.' });
+    }
+
+    const now = store.nowIso();
+    if (hardDelete) {
+      store.db.exec('BEGIN');
+      try {
+        store.db.prepare('DELETE FROM fee_ledger WHERE student_id = ?').run(id);
+        store.db.prepare('DELETE FROM admission_applications WHERE student_id = ?').run(id);
+        store.db.prepare('DELETE FROM students WHERE student_id = ?').run(id);
+        if (stu.uid) {
+          store.db.prepare('DELETE FROM auth_accounts WHERE uid = ?').run(stu.uid);
+        }
+        store.db.exec('COMMIT');
+      } catch (txErr) {
+        store.db.exec('ROLLBACK');
+        throw txErr;
+      }
+    } else {
+      store.db
+        .prepare("UPDATE students SET archived = 1, account_status = 'suspended', admission_status = 'Inactive', updated_at = ? WHERE student_id = ?")
+        .run(now, id);
+      if (stu.uid) {
+        store.db
+          .prepare("UPDATE auth_accounts SET account_status = 'suspended', admission_status = 'Inactive', token_version = token_version + 1, updated_at = ? WHERE uid = ?")
+          .run(now, stu.uid);
+      }
+    }
+
+    store.writeAuditLog({
+      actorUid: req.authCtx!.uid,
+      actorRole: req.authCtx!.role,
+      action: hardDelete ? 'STUDENT_HARD_DELETED' : 'STUDENT_ARCHIVED',
+      targetPath: `students/${id}`,
+      branchId: stu.branch_id,
+      details: `${hardDelete ? 'Permanently deleted' : 'Archived'} student ${stu.full_name}`,
+    });
+
+    return res.json({ deleted: true, archived: !hardDelete, studentId: id });
+  });
+
+  // =========================================================================
+  // BATCHES & CAPACITY MANAGEMENT
+  // =========================================================================
+
+  app.get('/api/batches', async (req: AuthedRequest, res) => {
+    const resolved = await resolveRequestAuth(req).catch(() => ({ ok: false as const, ctx: undefined }));
+    const ctx = resolved.ok ? resolved.ctx : undefined;
+    let scope: ServerBranchScope = 'all';
+    if (ctx?.role === 'branch_manager') {
+      scope = ctx.branchId;
+    } else if (typeof req.query.branchId === 'string' && req.query.branchId !== 'all') {
+      scope = toSafeBranch(req.query.branchId);
+    }
+    const includeArchived = req.query.includeArchived === 'true' && (ctx?.role === 'admin' || ctx?.role === 'branch_manager');
+    return res.json({ batches: store.listBatches(scope, includeArchived) });
+  });
+
+  app.post('/api/batches', requireAdminOrManager, (req: AuthedRequest, res) => {
+    const {
+      name,
+      branchId,
+      classLevel = 'Class 10',
+      board = 'CBSE',
+      subjects = [],
+      teacherUid = null,
+      teacherName = null,
+      scheduleSummary = '',
+      capacity = 40,
+      published = true,
+    } = req.body as {
+      name?: string;
+      branchId?: string;
+      classLevel?: string;
+      board?: string;
+      subjects?: string[];
+      teacherUid?: string | null;
+      teacherName?: string | null;
+      scheduleSummary?: string;
+      capacity?: number;
+      published?: boolean;
+    };
+
+    if (!name?.trim()) {
+      return res.status(400).json({ error: 'Batch name is required.' });
+    }
+    const targetBranch =
+      req.authCtx!.role === 'branch_manager'
+        ? req.authCtx!.branchId
+        : toSafeBranch(branchId || req.authCtx!.branchId);
+    const cleanName = name.trim().slice(0, 64);
+    const safeCapacity = Math.max(1, Math.min(500, Math.round(Number(capacity) || 40)));
+    const batchId = store.generateId('batch');
+    const now = store.nowIso();
+
+    store.db
+      .prepare(
+        `INSERT INTO batches (
+          batch_id, name, branch_id, class_level, board, subjects_json,
+          teacher_uid, teacher_name, schedule_summary, capacity, archived, published, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
+      )
+      .run(
+        batchId,
+        cleanName,
+        targetBranch,
+        String(classLevel).trim().slice(0, 40),
+        String(board).trim().slice(0, 60),
+        JSON.stringify(Array.isArray(subjects) ? subjects.map((s) => String(s).trim()).filter(Boolean) : []),
+        teacherUid ? String(teacherUid).slice(0, 80) : null,
+        teacherName ? String(teacherName).slice(0, 120) : null,
+        String(scheduleSummary || '').slice(0, 200),
+        safeCapacity,
+        published === false ? 0 : 1,
+        now,
+        now
+      );
+
+    store.writeAuditLog({
+      actorUid: req.authCtx!.uid,
+      actorRole: req.authCtx!.role,
+      action: 'BATCH_CREATED',
+      targetPath: `batches/${batchId}`,
+      branchId: targetBranch,
+      details: `Created batch ${cleanName} (${classLevel}, capacity ${safeCapacity}).`,
+    });
+
+    const created = store.listBatches(targetBranch, true).find((b) => b.batchId === batchId);
+    return res.status(201).json({ created: true, batch: created });
+  });
+
+  app.patch('/api/batches/:id', requireAdminOrManager, (req: AuthedRequest, res) => {
+    const { id } = req.params;
+    const existing = store.db.prepare('SELECT * FROM batches WHERE batch_id = ?').get(id) as
+      | { batch_id: string; name: string; branch_id: ServerBranchId }
+      | undefined;
+    if (!existing) {
+      return res.status(404).json({ error: 'Batch not found.' });
+    }
+    if (req.authCtx!.role === 'branch_manager' && existing.branch_id !== req.authCtx!.branchId) {
+      return res.status(403).json({ error: 'Cross-branch batch modification denied.' });
+    }
+    const { name, classLevel, board, subjects, teacherUid, teacherName, scheduleSummary, capacity, archived, published } =
+      req.body as {
+        name?: string;
+        classLevel?: string;
+        board?: string;
+        subjects?: string[];
+        teacherUid?: string | null;
+        teacherName?: string | null;
+        scheduleSummary?: string;
+        capacity?: number;
+        archived?: boolean;
+        published?: boolean;
+      };
+    const now = store.nowIso();
+    const cleanName = name?.trim() ? name.trim().slice(0, 64) : existing.name;
+
+    store.db
+      .prepare(
+        `UPDATE batches
+         SET name = ?,
+             class_level = COALESCE(?, class_level),
+             board = COALESCE(?, board),
+             subjects_json = COALESCE(?, subjects_json),
+             teacher_uid = COALESCE(?, teacher_uid),
+             teacher_name = COALESCE(?, teacher_name),
+             schedule_summary = COALESCE(?, schedule_summary),
+             capacity = COALESCE(?, capacity),
+             archived = COALESCE(?, archived),
+             published = COALESCE(?, published),
+             updated_at = ?
+         WHERE batch_id = ?`
+      )
+      .run(
+        cleanName,
+        classLevel ? classLevel.slice(0, 40) : null,
+        board ? board.slice(0, 60) : null,
+        Array.isArray(subjects) ? JSON.stringify(subjects.map((s) => String(s).trim()).filter(Boolean)) : null,
+        teacherUid === undefined ? null : teacherUid ? String(teacherUid).slice(0, 80) : null,
+        teacherName === undefined ? null : teacherName ? String(teacherName).slice(0, 120) : null,
+        scheduleSummary !== undefined ? String(scheduleSummary).slice(0, 200) : null,
+        capacity !== undefined ? Math.max(1, Math.min(500, Math.round(Number(capacity) || 40))) : null,
+        typeof archived === 'boolean' ? (archived ? 1 : 0) : null,
+        typeof published === 'boolean' ? (published ? 1 : 0) : null,
+        now,
+        id
+      );
+
+    if (cleanName !== existing.name) {
+      store.db
+        .prepare('UPDATE students SET batch_id = ?, updated_at = ? WHERE batch_id = ? AND branch_id = ?')
+        .run(cleanName, now, existing.name, existing.branch_id);
+    }
+
+    const updated = store.listBatches(existing.branch_id, true).find((b) => b.batchId === id);
+    return res.json({ updated: true, batch: updated });
+  });
+
+  app.delete('/api/batches/:id', requireAdminOrManager, (req: AuthedRequest, res) => {
+    const { id } = req.params;
+    const hardDelete = req.query.hard === 'true';
+    const existing = store.db.prepare('SELECT batch_id, branch_id, name FROM batches WHERE batch_id = ?').get(id) as
+      | { batch_id: string; branch_id: ServerBranchId; name: string }
+      | undefined;
+    if (!existing) {
+      return res.status(404).json({ error: 'Batch not found.' });
+    }
+    if (req.authCtx!.role === 'branch_manager' && existing.branch_id !== req.authCtx!.branchId) {
+      return res.status(403).json({ error: 'Cross-branch batch deletion denied.' });
+    }
+    if (hardDelete && req.authCtx!.role !== 'admin') {
+      return res.status(403).json({ error: 'Permanent batch deletion requires Super Admin.' });
+    }
+    if (hardDelete) {
+      store.db.prepare('DELETE FROM batches WHERE batch_id = ?').run(id);
+    } else {
+      store.db.prepare('UPDATE batches SET archived = 1, published = 0, updated_at = ? WHERE batch_id = ?').run(store.nowIso(), id);
+    }
+    store.writeAuditLog({
+      actorUid: req.authCtx!.uid,
+      actorRole: req.authCtx!.role,
+      action: hardDelete ? 'BATCH_DELETED' : 'BATCH_ARCHIVED',
+      targetPath: `batches/${id}`,
+      branchId: existing.branch_id,
+      details: `${hardDelete ? 'Deleted' : 'Archived'} batch ${existing.name}`,
+    });
+    return res.json({ deleted: true, archived: !hardDelete, batchId: id });
+  });
+
+  // =========================================================================
+  // FEE PLANS & VERIFIED FEE LEDGER
+  // =========================================================================
+
+  app.get('/api/fees/plans', requireAuth, (req: AuthedRequest, res) => {
+    const branchParam = typeof req.query.branchId === 'string' && req.query.branchId !== 'all' ? toSafeBranch(req.query.branchId) : 'all';
+    const scope: ServerBranchScope =
+      req.authCtx!.role === 'branch_manager' ? req.authCtx!.branchId : branchParam;
+    const activeOnly = req.query.activeOnly === 'true';
+    return res.json({ plans: store.listFeePlans(scope, activeOnly) });
+  });
+
+  app.post('/api/fees/plans', requireAdmin, (req: AuthedRequest, res) => {
+    const {
+      name,
+      branchId = 'all',
+      classLevel = 'All',
+      frequency = 'Monthly',
+      amount,
+      currency = 'INR',
+      description = '',
+      active = true,
+    } = req.body as {
+      name?: string;
+      branchId?: string;
+      classLevel?: string;
+      frequency?: 'Monthly' | 'Quarterly' | 'Half-yearly' | 'Annual' | 'Custom';
+      amount?: number;
+      currency?: string;
+      description?: string;
+      active?: boolean;
+    };
+    if (!name?.trim() || amount === undefined || Number(amount) < 0) {
+      return res.status(400).json({ error: 'Fee plan name and non-negative amount are required.' });
+    }
+    const validFreq = new Set(['Monthly', 'Quarterly', 'Half-yearly', 'Annual', 'Custom']);
+    const safeFreq = validFreq.has(frequency) ? frequency : 'Monthly';
+    const safeBranch = branchId === 'all' ? 'all' : toSafeBranch(branchId);
+    const safeAmount = Math.round(Number(amount));
+    const planId = store.generateId('fplan');
+    const now = store.nowIso();
+
+    store.db
+      .prepare(
+        `INSERT INTO fee_plans (
+          plan_id, name, branch_id, class_level, frequency, amount, currency, description, active, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        planId,
+        name.trim().slice(0, 120),
+        safeBranch,
+        String(classLevel).slice(0, 40),
+        safeFreq,
+        safeAmount,
+        String(currency || 'INR').slice(0, 8).toUpperCase(),
+        String(description || '').slice(0, 300),
+        active === false ? 0 : 1,
+        now,
+        now
+      );
+
+    store.writeAuditLog({
+      actorUid: req.authCtx!.uid,
+      actorRole: req.authCtx!.role,
+      action: 'FEE_PLAN_CREATED',
+      targetPath: `feePlans/${planId}`,
+      branchId: safeBranch,
+      details: `${name.trim()} (${safeFreq}) - ${safeAmount}`,
+    });
+
+    const created = store.listFeePlans('all', false).find((p) => p.planId === planId);
+    return res.status(201).json({ created: true, plan: created });
+  });
+
+  app.patch('/api/fees/plans/:id', requireAdmin, (req: AuthedRequest, res) => {
+    const { id } = req.params;
+    const existing = store.db.prepare('SELECT plan_id FROM fee_plans WHERE plan_id = ?').get(id);
+    if (!existing) {
+      return res.status(404).json({ error: 'Fee plan not found.' });
+    }
+    const { name, branchId, classLevel, frequency, amount, currency, description, active } = req.body as {
+      name?: string;
+      branchId?: string;
+      classLevel?: string;
+      frequency?: string;
+      amount?: number;
+      currency?: string;
+      description?: string;
+      active?: boolean;
+    };
+    const validFreq = new Set(['Monthly', 'Quarterly', 'Half-yearly', 'Annual', 'Custom']);
+    const safeFreq = frequency && validFreq.has(frequency) ? frequency : null;
+    const safeBranch = branchId ? (branchId === 'all' ? 'all' : toSafeBranch(branchId)) : null;
+
+    store.db
+      .prepare(
+        `UPDATE fee_plans
+         SET name = COALESCE(?, name),
+             branch_id = COALESCE(?, branch_id),
+             class_level = COALESCE(?, class_level),
+             frequency = COALESCE(?, frequency),
+             amount = COALESCE(?, amount),
+             currency = COALESCE(?, currency),
+             description = COALESCE(?, description),
+             active = COALESCE(?, active),
+             updated_at = ?
+         WHERE plan_id = ?`
+      )
+      .run(
+        name ? name.trim().slice(0, 120) : null,
+        safeBranch,
+        classLevel ? classLevel.slice(0, 40) : null,
+        safeFreq,
+        amount !== undefined ? Math.max(0, Math.round(Number(amount))) : null,
+        currency ? currency.slice(0, 8).toUpperCase() : null,
+        description !== undefined ? String(description).slice(0, 300) : null,
+        typeof active === 'boolean' ? (active ? 1 : 0) : null,
+        store.nowIso(),
+        id
+      );
+
+    const updated = store.listFeePlans('all', false).find((p) => p.planId === id);
+    return res.json({ updated: true, plan: updated });
+  });
+
+  app.delete('/api/fees/plans/:id', requireAdmin, (req: AuthedRequest, res) => {
+    const { id } = req.params;
+    const existing = store.db.prepare('SELECT plan_id, name FROM fee_plans WHERE plan_id = ?').get(id) as
+      | { plan_id: string; name: string }
+      | undefined;
+    if (!existing) {
+      return res.status(404).json({ error: 'Fee plan not found.' });
+    }
+    store.db.prepare('DELETE FROM fee_plans WHERE plan_id = ?').run(id);
+    store.writeAuditLog({
+      actorUid: req.authCtx!.uid,
+      actorRole: req.authCtx!.role,
+      action: 'FEE_PLAN_DELETED',
+      targetPath: `feePlans/${id}`,
+      branchId: 'all',
+      details: `Deleted fee plan ${existing.name}`,
+    });
+    return res.json({ deleted: true, planId: id });
+  });
+
+  app.get('/api/fees/ledger', requireAuth, (req: AuthedRequest, res) => {
+    if (req.authCtx!.role === 'teacher') {
+      return res.status(403).json({ error: 'Faculty accounts are not permitted to access financial ledgers.' });
+    }
+    if (req.authCtx!.role === 'student') {
+      const stu = store.db
+        .prepare('SELECT student_id FROM students WHERE uid = ? OR student_id = ? LIMIT 1')
+        .get(req.authCtx!.uid, req.authCtx!.uid) as { student_id: string } | undefined;
+      if (!stu) {
+        return res.json({
+          entries: [],
+          summary: { totalBase: 0, totalDiscount: 0, totalNet: 0, totalCollected: 0, totalDue: 0 },
+        });
+      }
+      return res.json(store.listFeeLedger('all', stu.student_id));
+    }
+
+    const scope: ServerBranchScope =
+      req.authCtx!.role === 'branch_manager'
+        ? req.authCtx!.branchId
+        : typeof req.query.branchId === 'string' && req.query.branchId !== 'all'
+        ? toSafeBranch(req.query.branchId)
+        : 'all';
+    const studentId = typeof req.query.studentId === 'string' ? req.query.studentId : undefined;
+    const statusFilter = typeof req.query.status === 'string' ? req.query.status : undefined;
+    return res.json(store.listFeeLedger(scope, studentId, statusFilter));
+  });
+
+  app.post('/api/fees/ledger', requireAdminOrManager, (req: AuthedRequest, res) => {
+    const {
+      studentId,
+      planId = null,
+      billingLabel = 'Monthly Tuition Fee',
+      baseAmount,
+      discountAmount = 0,
+      paidAmount = 0,
+      paymentMethod,
+      receiptNo,
+      notes,
+    } = req.body as {
+      studentId?: string;
+      planId?: string | null;
+      billingLabel?: string;
+      baseAmount?: number;
+      discountAmount?: number;
+      paidAmount?: number;
+      paymentMethod?: string;
+      receiptNo?: string;
+      notes?: string;
+    };
+
+    if (!studentId?.trim()) {
+      return res.status(400).json({ error: 'studentId is required.' });
+    }
+    const stu = store.db
+      .prepare('SELECT student_id, uid, branch_id, full_name FROM students WHERE student_id = ?')
+      .get(studentId.trim()) as { student_id: string; uid: string | null; branch_id: ServerBranchId; full_name: string } | undefined;
+    if (!stu) {
+      return res.status(404).json({ error: 'Student not found.' });
+    }
+    if (req.authCtx!.role === 'branch_manager' && stu.branch_id !== req.authCtx!.branchId) {
+      return res.status(403).json({ error: 'Cross-branch fee recording denied.' });
+    }
+
+    let resolvedBase = baseAmount !== undefined ? Math.max(0, Math.round(Number(baseAmount))) : 0;
+    let resolvedLabel = String(billingLabel || 'Tuition Fee').trim().slice(0, 120);
+    if (planId) {
+      const plan = store.db.prepare('SELECT amount, name FROM fee_plans WHERE plan_id = ?').get(planId) as
+        | { amount: number; name: string }
+        | undefined;
+      if (plan) {
+        if (baseAmount === undefined) resolvedBase = Number(plan.amount || 0);
+        if (!billingLabel) resolvedLabel = plan.name;
+      }
+    }
+    if (resolvedBase <= 0) {
+      return res.status(400).json({ error: 'A positive baseAmount or valid fee plan is required.' });
+    }
+
+    const safeDiscount = Math.min(resolvedBase, Math.max(0, Math.round(Number(discountAmount) || 0)));
+    const netAmount = Math.max(0, resolvedBase - safeDiscount);
+    const safePaid = Math.min(netAmount, Math.max(0, Math.round(Number(paidAmount) || 0)));
+    const dueAmount = Math.max(0, netAmount - safePaid);
+    const status: 'Paid' | 'Partial' | 'Unpaid' = dueAmount === 0 ? 'Paid' : safePaid > 0 ? 'Partial' : 'Unpaid';
+    const finalReceipt =
+      safePaid > 0
+        ? receiptNo?.trim() || `#ERI-${new Date().getFullYear()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`
+        : null;
+    const now = store.nowIso();
+    const ledgerId = store.generateId('fee');
+
+    store.db.exec('BEGIN');
+    try {
+      store.db
+        .prepare(
+          `INSERT INTO fee_ledger (
+            ledger_id, student_id, student_uid, branch_id, plan_id, billing_label,
+            base_amount, discount_amount, net_amount, paid_amount, due_amount, status,
+            payment_method, receipt_no, verified_by_uid, paid_at, notes, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          ledgerId,
+          stu.student_id,
+          stu.uid,
+          stu.branch_id,
+          planId || null,
+          resolvedLabel,
+          resolvedBase,
+          safeDiscount,
+          netAmount,
+          safePaid,
+          dueAmount,
+          status,
+          safePaid > 0 ? String(paymentMethod || 'Cash / Counter').slice(0, 60) : null,
+          finalReceipt,
+          req.authCtx!.uid,
+          safePaid > 0 ? now : null,
+          notes ? String(notes).slice(0, 400) : null,
+          now,
+          now
+        );
+      store.recalculateStudentFees(stu.student_id);
+      store.db.exec('COMMIT');
+    } catch (txErr) {
+      store.db.exec('ROLLBACK');
+      throw txErr;
+    }
+
+    store.writeAuditLog({
+      actorUid: req.authCtx!.uid,
+      actorRole: req.authCtx!.role,
+      action: 'FEE_LEDGER_CREATED',
+      targetPath: `feeLedger/${ledgerId}`,
+      branchId: stu.branch_id,
+      details: `${stu.student_id}: net=${netAmount}, paid=${safePaid}, due=${dueAmount} (${status})`,
+    });
+
+    const entry = store.listFeeLedger(stu.branch_id, stu.student_id).entries.find((e) => e.ledgerId === ledgerId);
+    const studentFees = store.recalculateStudentFees(stu.student_id);
+    return res.status(201).json({ created: true, entry, studentFees });
+  });
+
+  app.patch('/api/fees/ledger/:id', requireAdminOrManager, (req: AuthedRequest, res) => {
+    const { id } = req.params;
+    const existing = store.db.prepare('SELECT * FROM fee_ledger WHERE ledger_id = ?').get(id) as
+      | {
+          ledger_id: string;
+          student_id: string;
+          branch_id: ServerBranchId;
+          base_amount: number;
+          discount_amount: number;
+          paid_amount: number;
+          billing_label: string;
+          payment_method: string | null;
+          receipt_no: string | null;
+          notes: string | null;
+        }
+      | undefined;
+    if (!existing) {
+      return res.status(404).json({ error: 'Fee ledger entry not found.' });
+    }
+    if (req.authCtx!.role === 'branch_manager' && existing.branch_id !== req.authCtx!.branchId) {
+      return res.status(403).json({ error: 'Cross-branch fee modification denied.' });
+    }
+
+    const { addPaymentAmount, paidAmount, discountAmount, paymentMethod, receiptNo, notes, billingLabel } = req.body as {
+      addPaymentAmount?: number;
+      paidAmount?: number;
+      discountAmount?: number;
+      paymentMethod?: string;
+      receiptNo?: string;
+      notes?: string;
+      billingLabel?: string;
+    };
+
+    const nextDiscount =
+      discountAmount !== undefined
+        ? Math.min(existing.base_amount, Math.max(0, Math.round(Number(discountAmount))))
+        : existing.discount_amount;
+    const netAmount = Math.max(0, existing.base_amount - nextDiscount);
+    const rawPaid =
+      addPaymentAmount !== undefined
+        ? existing.paid_amount + Math.max(0, Math.round(Number(addPaymentAmount)))
+        : paidAmount !== undefined
+        ? Math.max(0, Math.round(Number(paidAmount)))
+        : existing.paid_amount;
+    const safePaid = Math.min(netAmount, rawPaid);
+    const dueAmount = Math.max(0, netAmount - safePaid);
+    const status: 'Paid' | 'Partial' | 'Unpaid' = dueAmount === 0 ? 'Paid' : safePaid > 0 ? 'Partial' : 'Unpaid';
+    const nextReceipt =
+      safePaid > 0
+        ? receiptNo?.trim() || existing.receipt_no || `#ERI-${new Date().getFullYear()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`
+        : null;
+    const now = store.nowIso();
+
+    store.db.exec('BEGIN');
+    try {
+      store.db
+        .prepare(
+          `UPDATE fee_ledger
+           SET billing_label = ?,
+               discount_amount = ?,
+               net_amount = ?,
+               paid_amount = ?,
+               due_amount = ?,
+               status = ?,
+               payment_method = ?,
+               receipt_no = ?,
+               verified_by_uid = ?,
+               paid_at = COALESCE(?, paid_at),
+               notes = ?,
+               updated_at = ?
+           WHERE ledger_id = ?`
+        )
+        .run(
+          billingLabel ? billingLabel.trim().slice(0, 120) : existing.billing_label,
+          nextDiscount,
+          netAmount,
+          safePaid,
+          dueAmount,
+          status,
+          paymentMethod ? paymentMethod.slice(0, 60) : existing.payment_method || (safePaid > 0 ? 'Cash / Counter' : null),
+          nextReceipt,
+          req.authCtx!.uid,
+          safePaid > 0 ? now : null,
+          notes !== undefined ? (notes ? String(notes).slice(0, 400) : null) : existing.notes,
+          now,
+          id
+        );
+      store.recalculateStudentFees(existing.student_id);
+      store.db.exec('COMMIT');
+    } catch (txErr) {
+      store.db.exec('ROLLBACK');
+      throw txErr;
+    }
+
+    store.writeAuditLog({
+      actorUid: req.authCtx!.uid,
+      actorRole: req.authCtx!.role,
+      action: 'FEE_LEDGER_PAYMENT_RECORDED',
+      targetPath: `feeLedger/${id}`,
+      branchId: existing.branch_id,
+      details: `${existing.student_id}: paid=${safePaid}/${netAmount}, due=${dueAmount} (${status})`,
+    });
+
+    const entry = store.listFeeLedger(existing.branch_id, existing.student_id).entries.find((e) => e.ledgerId === id);
+    const studentFees = store.recalculateStudentFees(existing.student_id);
+    return res.json({ updated: true, entry, studentFees });
+  });
+
+  app.delete('/api/fees/ledger/:id', requireAdmin, (req: AuthedRequest, res) => {
+    const { id } = req.params;
+    const existing = store.db.prepare('SELECT ledger_id, student_id, branch_id FROM fee_ledger WHERE ledger_id = ?').get(id) as
+      | { ledger_id: string; student_id: string; branch_id: ServerBranchId }
+      | undefined;
+    if (!existing) {
+      return res.status(404).json({ error: 'Fee ledger entry not found.' });
+    }
+    store.db.prepare('DELETE FROM fee_ledger WHERE ledger_id = ?').run(id);
+    const studentFees = store.recalculateStudentFees(existing.student_id);
+    if (!studentFees) {
+      store.db
+        .prepare("UPDATE students SET fee_amount = 0, fee_paid = 0, fee_due = 0, fee_status = 'Unpaid', updated_at = ? WHERE student_id = ?")
+        .run(store.nowIso(), existing.student_id);
+    }
+    store.writeAuditLog({
+      actorUid: req.authCtx!.uid,
+      actorRole: req.authCtx!.role,
+      action: 'FEE_LEDGER_DELETED',
+      targetPath: `feeLedger/${id}`,
+      branchId: existing.branch_id,
+      details: `Removed fee ledger entry ${id} for ${existing.student_id}`,
+    });
+    return res.json({ deleted: true, ledgerId: id, studentFees: studentFees || { feeAmount: 0, feePaid: 0, feeDue: 0, feeStatus: 'Unpaid' } });
+  });
+
+  app.get('/api/admin/audit-logs', requireAdminOrManager, (req: AuthedRequest, res) => {
+    const scope =
+      req.authCtx!.role === 'branch_manager'
+        ? req.authCtx!.branchId
+        : req.authCtx!.branchScope === 'none'
+        ? 'all'
+        : req.authCtx!.branchScope;
     return res.json({ logs: store.listAuditLogs(scope) });
   });
 
   // ADMIN-ASSISTED PASSWORD RESET APPROVAL & TEACHER ONBOARDING (ZERO PASSWORD VISIBILITY)
-  app.get('/api/admin/password-resets', requireAdmin, (req: AuthedRequest, res) => {
-    const scope = req.authCtx!.branchScope === 'none' ? 'all' : req.authCtx!.branchScope;
+  app.get('/api/admin/password-resets', requireAdminOrManager, (req: AuthedRequest, res) => {
+    const scope =
+      req.authCtx!.role === 'branch_manager'
+        ? req.authCtx!.branchId
+        : req.authCtx!.branchScope === 'none'
+        ? 'all'
+        : req.authCtx!.branchScope;
     return res.json({ requests: store.listPasswordResetRequests(scope) });
   });
 
-  app.post('/api/admin/password-resets/:requestId/approve', requireAdmin, (req: AuthedRequest, res) => {
+  app.post('/api/admin/password-resets/:requestId/approve', requireAdminOrManager, (req: AuthedRequest, res) => {
     const { requestId } = req.params;
     const resetReq = store.getPasswordResetRequest(requestId);
     if (!resetReq) {
       return res.status(404).json({ error: 'Password reset request not found.' });
     }
     const targetAcc = store.getAccountByUid(resetReq.target_uid);
-    if (!targetAcc || targetAcc.role === 'admin') {
-      return res.status(403).json({ error: 'Target account cannot be reset via admin recovery portal.' });
+    if (!targetAcc || targetAcc.role === 'admin' || (req.authCtx!.role === 'branch_manager' && targetAcc.role === 'branch_manager')) {
+      return res.status(403).json({ error: 'Target account cannot be reset via branch recovery portal.' });
     }
-    const scope = req.authCtx!.branchScope;
+    const scope = req.authCtx!.role === 'branch_manager' ? req.authCtx!.branchId : req.authCtx!.branchScope;
     if (scope !== 'all' && scope !== 'none' && targetAcc.branch_id !== scope) {
       return res.status(403).json({ error: 'Cross-branch password reset approval denied.' });
     }
@@ -2470,7 +3832,7 @@ export function createServerApp(options?: { dbPath?: string }) {
     });
   });
 
-  app.post('/api/admin/password-resets/:requestId/reject', requireAdmin, (req: AuthedRequest, res) => {
+  app.post('/api/admin/password-resets/:requestId/reject', requireAdminOrManager, (req: AuthedRequest, res) => {
     const { requestId } = req.params;
     const reason = String(req.body?.reason || 'Identity verification unsuccessful').slice(0, 300);
     const resetReq = store.getPasswordResetRequest(requestId);
@@ -2478,7 +3840,7 @@ export function createServerApp(options?: { dbPath?: string }) {
       return res.status(404).json({ error: 'Password reset request not found.' });
     }
     const targetAcc = store.getAccountByUid(resetReq.target_uid);
-    const scope = req.authCtx!.branchScope;
+    const scope = req.authCtx!.role === 'branch_manager' ? req.authCtx!.branchId : req.authCtx!.branchScope;
     if (targetAcc && scope !== 'all' && scope !== 'none' && targetAcc.branch_id !== scope) {
       return res.status(403).json({ error: 'Cross-branch password reset access denied.' });
     }
@@ -2496,8 +3858,13 @@ export function createServerApp(options?: { dbPath?: string }) {
     return res.json({ rejected: true, requestId });
   });
 
-  app.get('/api/admin/teachers', requireAdmin, (req: AuthedRequest, res) => {
-    const scope = req.authCtx!.branchScope === 'none' ? 'all' : req.authCtx!.branchScope;
+  app.get('/api/admin/teachers', requireAdminOrManager, (req: AuthedRequest, res) => {
+    const scope =
+      req.authCtx!.role === 'branch_manager'
+        ? req.authCtx!.branchId
+        : req.authCtx!.branchScope === 'none'
+        ? 'all'
+        : req.authCtx!.branchScope;
     const rows = store.listTeachers(scope);
     return res.json({
       teachers: rows.map((row) => ({
@@ -2508,7 +3875,7 @@ export function createServerApp(options?: { dbPath?: string }) {
     });
   });
 
-  app.post('/api/admin/teachers', requireAdmin, (req: AuthedRequest, res) => {
+  app.post('/api/admin/teachers', requireAdminOrManager, (req: AuthedRequest, res) => {
     try {
       const body = (req.body || {}) as Record<string, unknown>;
       if ('password' in body || 'initialPassword' in body || 'temporaryPassword' in body) {
@@ -2523,10 +3890,11 @@ export function createServerApp(options?: { dbPath?: string }) {
       const phoneRaw = body.phoneNumber ? String(body.phoneNumber).trim() : '';
       const countryCode = String(body.countryCode || '+91');
       const subject = String(body.subject || 'Biology / Science').trim().slice(0, 100);
-      const branchId = toSafeBranch(body.branchId ? String(body.branchId) : 'sobhan');
+      const requestedBranch = toSafeBranch(body.branchId ? String(body.branchId) : req.authCtx!.branchId);
+      const branchId = req.authCtx!.role === 'branch_manager' ? req.authCtx!.branchId : requestedBranch;
       const branchScopeRaw = body.branchScope ? String(body.branchScope) : branchId;
       const requestedScope: ServerBranchScope =
-        branchScopeRaw === 'all' && req.authCtx!.branchScope === 'all' ? 'all' : branchId;
+        branchScopeRaw === 'all' && req.authCtx!.role === 'admin' && req.authCtx!.branchScope === 'all' ? 'all' : branchId;
 
       if (!fullName) {
         return res.status(400).json({ error: 'Faculty full name is required.' });
@@ -2631,13 +3999,13 @@ export function createServerApp(options?: { dbPath?: string }) {
     }
   });
 
-  app.patch('/api/admin/teachers/:uid', requireAdmin, (req: AuthedRequest, res) => {
+  app.patch('/api/admin/teachers/:uid', requireAdminOrManager, (req: AuthedRequest, res) => {
     const { uid } = req.params;
     const existing = store.getAccountByUid(uid);
     if (!existing || existing.role !== 'teacher') {
       return res.status(404).json({ error: 'Teacher account not found.' });
     }
-    const adminScope = req.authCtx!.branchScope;
+    const adminScope = req.authCtx!.role === 'branch_manager' ? req.authCtx!.branchId : req.authCtx!.branchScope;
     if (adminScope !== 'all' && adminScope !== 'none' && existing.branch_id !== adminScope) {
       return res.status(403).json({ error: 'Cross-branch teacher modification denied.' });
     }
@@ -2651,8 +4019,17 @@ export function createServerApp(options?: { dbPath?: string }) {
     };
 
     const nextBranch = branchId ? toSafeBranch(branchId) : existing.branch_id;
+    if (req.authCtx!.role === 'branch_manager' && nextBranch !== req.authCtx!.branchId) {
+      return res.status(403).json({ error: 'Branch managers cannot move faculty across branches.' });
+    }
     const nextScope: ServerBranchScope =
-      branchScope === 'all' && adminScope === 'all' ? 'all' : branchScope ? toSafeBranch(branchScope) : existing.branch_scope;
+      branchScope === 'all' && req.authCtx!.role === 'admin' && adminScope === 'all'
+        ? 'all'
+        : req.authCtx!.role === 'branch_manager'
+        ? req.authCtx!.branchId
+        : branchScope
+        ? toSafeBranch(branchScope)
+        : existing.branch_scope;
     const nextStatus = accountStatus === 'suspended' ? 'suspended' : 'active';
     const allowedPerms = new Set(getDefaultPermissionsForRole('teacher'));
     const nextPermsJson = Array.isArray(permissions)
@@ -2692,7 +4069,7 @@ export function createServerApp(options?: { dbPath?: string }) {
 
   // TEACHER PORTAL — STRICTLY BRANCH-SCOPED ROSTER (NO SECRETS OR PASSWORD HASHES)
   app.get('/api/teacher/students', requireStaffOrAdmin, (req: AuthedRequest, res) => {
-    if (!hasPermission(req.authCtx, 'view_assigned_students')) {
+    if (req.authCtx!.role === 'teacher' && !hasPermission(req.authCtx, 'view_assigned_students')) {
       return res.status(403).json({ error: 'Your account lacks view_assigned_students permission.' });
     }
     const scope: ServerBranchScope =
@@ -2710,9 +4087,479 @@ export function createServerApp(options?: { dbPath?: string }) {
         curriculum: r.curriculum,
         admissionStatus: r.admission_status,
         accountStatus: r.account_status,
-        feeStatus: r.fee_status,
       })),
     });
+  });
+
+  // =========================================================================
+  // PHASE 1: FEATURE FLAGS, VISIBILITY RULES, STAFF & SAFE DATABASE BACKUP
+  // =========================================================================
+
+  app.get('/api/feature-flags', (_req, res) => {
+    return res.json({ flags: store.listFeatureFlags() });
+  });
+
+  app.put('/api/admin/feature-flags', requireAdmin, (req: AuthedRequest, res) => {
+    try {
+      const body = (req.body || {}) as {
+        featureKey?: string;
+        label?: string;
+        mode?: 'free' | 'paid' | 'locked';
+        enabled?: boolean;
+        visibilityRules?: { classes?: string[]; boards?: string[]; branches?: string[]; batches?: string[] };
+        flags?: Array<{
+          featureKey: string;
+          label?: string;
+          mode: 'free' | 'paid' | 'locked';
+          enabled: boolean;
+          visibilityRules?: { classes?: string[]; boards?: string[]; branches?: string[]; batches?: string[] };
+        }>;
+      };
+      const items = Array.isArray(body.flags)
+        ? body.flags
+        : body.featureKey
+        ? [
+            {
+              featureKey: body.featureKey,
+              label: body.label,
+              mode: body.mode || 'free',
+              enabled: body.enabled !== false,
+              visibilityRules: body.visibilityRules,
+            },
+          ]
+        : [];
+      if (items.length === 0) {
+        return res.status(400).json({ error: 'Provide featureKey or flags array.' });
+      }
+      let updatedFlags = store.listFeatureFlags();
+      for (const item of items) {
+        const mode = item.mode === 'paid' || item.mode === 'locked' ? item.mode : 'free';
+        updatedFlags = store.upsertFeatureFlag({
+          featureKey: String(item.featureKey).slice(0, 64),
+          label: item.label ? String(item.label).slice(0, 120) : undefined,
+          mode,
+          enabled: Boolean(item.enabled),
+          visibilityRules: item.visibilityRules,
+          updatedBy: req.authCtx!.uid,
+        });
+      }
+      store.writeAuditLog({
+        actorUid: req.authCtx!.uid,
+        actorRole: req.authCtx!.role,
+        action: 'FEATURE_FLAGS_UPDATED',
+        targetPath: 'feature_flags',
+        branchId: 'all',
+        details: `Updated ${items.map((i) => i.featureKey).join(', ')}`,
+      });
+      return res.json({ updated: true, flags: updatedFlags });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update feature flags.' });
+    }
+  });
+
+  app.get('/api/admin/staff', requireAdmin, (req: AuthedRequest, res) => {
+    const scope = req.authCtx!.branchScope === 'none' ? 'all' : req.authCtx!.branchScope;
+    const rows = store.listStaff(scope);
+    return res.json({
+      staff: rows.map((row) => ({
+        ...sanitizeAccount(row),
+        hasPasswordSet: Boolean(row.password_hash),
+        passwordUpdatedAt: row.password_updated_at || null,
+      })),
+    });
+  });
+
+  app.post('/api/admin/staff', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      if ('password' in body || 'initialPassword' in body || 'temporaryPassword' in body) {
+        return res.status(400).json({
+          error:
+            'Administrators cannot choose or supply passwords for staff. Choose server-generated temporary onboarding or a passwordless one-time setup link.',
+        });
+      }
+      const roleRaw = String(body.role || 'branch_manager').trim();
+      const targetRole: ServerRole = roleRaw === 'teacher' ? 'teacher' : 'branch_manager';
+      const fullName = String(body.fullName || '').trim();
+      const emailRaw = body.email ? String(body.email).trim().toLowerCase() : '';
+      const phoneRaw = body.phoneNumber ? String(body.phoneNumber).trim() : '';
+      const countryCode = String(body.countryCode || '+91');
+      const subject = String(body.subject || (targetRole === 'branch_manager' ? 'Branch Administration' : 'Science')).slice(0, 100);
+      const branchId = toSafeBranch(body.branchId ? String(body.branchId) : 'sobhan');
+      const issueTempPassword = Boolean(body.issueTemporaryPassword);
+
+      if (!fullName) {
+        return res.status(400).json({ error: 'Staff full name is required.' });
+      }
+      if (!emailRaw && !phoneRaw) {
+        return res.status(400).json({ error: 'Provide either a staff email address or mobile number.' });
+      }
+      let normalizedPhone: { e164: string; countryCode: string } | null = null;
+      if (phoneRaw) {
+        const norm = normalizePhoneNumber(countryCode, phoneRaw);
+        normalizedPhone = { e164: norm.e164, countryCode: norm.countryCode };
+      }
+      if (emailRaw && store.getAccountByEmail(emailRaw)) {
+        return res.status(409).json({ error: 'An account with this email already exists.' });
+      }
+      if (normalizedPhone && store.getAccountByPhone(normalizedPhone.e164)) {
+        return res.status(409).json({ error: 'An account with this mobile number already exists.' });
+      }
+
+      const defaultPerms = getDefaultPermissionsForRole(targetRole);
+      const allowedSet = new Set(defaultPerms);
+      const customPerms = Array.isArray(body.permissions)
+        ? body.permissions.map((p) => String(p).trim()).filter((p) => allowedSet.has(p))
+        : [];
+      const finalPerms = customPerms.length > 0 ? customPerms : defaultPerms;
+
+      const uid = store.generateId(targetRole === 'branch_manager' ? 'mgr_u' : 'tch_u');
+      const now = store.nowIso();
+      let ephemeralTempPassword: string | undefined;
+      let passwordHash: string | null = null;
+      let mustChangePassword = 0;
+
+      if (issueTempPassword) {
+        ephemeralTempPassword = `Eri!${crypto.randomBytes(4).toString('hex')}9`;
+        passwordHash = await hashPassword(ephemeralTempPassword);
+        mustChangePassword = 1;
+      }
+
+      const onboardingToken = generateResetToken();
+      const tokenHash = sha256Hex(onboardingToken);
+      const expiresAt = Date.now() + 24 * 60 * 60 * 1000;
+
+      store.db.exec('BEGIN');
+      try {
+        store.db
+          .prepare(
+            `INSERT INTO auth_accounts (
+              uid, student_id, full_name, phone_e164, country_code, email, password_hash,
+              role, permissions_json, branch_id, branch_scope, curriculum, subject,
+              registration_method, phone_verified, email_verified, admission_status, account_status,
+              token_version, must_change_password, created_at, updated_at
+            ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'cbse', ?, 'admin_invited_staff', ?, ?, 'Admitted', 'active', 1, ?, ?, ?)`
+          )
+          .run(
+            uid,
+            fullName.slice(0, 120),
+            normalizedPhone?.e164 ?? null,
+            normalizedPhone?.countryCode ?? countryCode,
+            emailRaw || null,
+            passwordHash,
+            targetRole,
+            JSON.stringify(finalPerms),
+            branchId,
+            branchId,
+            subject,
+            normalizedPhone ? 1 : 0,
+            emailRaw ? 1 : 0,
+            mustChangePassword,
+            now,
+            now
+          );
+
+        if (!issueTempPassword) {
+          store.createPasswordResetRequest({
+            targetUid: uid,
+            requestedRole: targetRole,
+            identifierSubmitted: emailRaw || normalizedPhone!.e164,
+            verificationNote: `Admin ${targetRole} onboarding`,
+            status: 'token_issued',
+            tokenHash,
+            tokenExpiresAt: expiresAt,
+            approvedByUid: req.authCtx!.uid,
+          });
+        }
+        store.db.exec('COMMIT');
+      } catch (txErr) {
+        store.db.exec('ROLLBACK');
+        throw txErr;
+      }
+
+      store.writeAuditLog({
+        actorUid: req.authCtx!.uid,
+        actorRole: req.authCtx!.role,
+        action: 'STAFF_ACCOUNT_CREATED',
+        targetPath: `staff/${uid}`,
+        branchId,
+        details: `Created ${targetRole} scoped to ${branchId}.`,
+      });
+
+      const createdAcc = store.getAccountByUid(uid)!;
+      return res.status(201).json({
+        created: true,
+        staff: {
+          ...sanitizeAccount(createdAcc),
+          hasPasswordSet: Boolean(createdAcc.password_hash),
+          passwordUpdatedAt: createdAcc.password_updated_at || null,
+        },
+        ...(issueTempPassword
+          ? { temporaryPassword: ephemeralTempPassword }
+          : {
+              onboardingToken,
+              onboardingPath: `/#/login?resetToken=${encodeURIComponent(onboardingToken)}`,
+              expiresAt,
+            }),
+      });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to create staff account.' });
+    }
+  });
+
+  app.patch('/api/admin/staff/:uid', requireAdmin, (req: AuthedRequest, res) => {
+    const { uid } = req.params;
+    const existing = store.getAccountByUid(uid);
+    if (!existing || (existing.role !== 'branch_manager' && existing.role !== 'teacher')) {
+      return res.status(404).json({ error: 'Staff account not found.' });
+    }
+    const { branchId, permissions, accountStatus, subject } = req.body as {
+      branchId?: string;
+      permissions?: string[];
+      accountStatus?: 'active' | 'suspended';
+      subject?: string;
+    };
+    const nextBranch = branchId ? toSafeBranch(branchId) : existing.branch_id;
+    const nextStatus = accountStatus === 'suspended' ? 'suspended' : accountStatus === 'active' ? 'active' : existing.account_status;
+    const allowedSet = new Set(getDefaultPermissionsForRole(existing.role));
+    const nextPermsJson = Array.isArray(permissions)
+      ? JSON.stringify(permissions.map((p) => String(p).trim()).filter((p) => allowedSet.has(p)))
+      : existing.permissions_json || JSON.stringify(getDefaultPermissionsForRole(existing.role));
+    const bump = nextStatus === 'suspended' ? 1 : 0;
+    const now = store.nowIso();
+
+    store.db
+      .prepare(
+        `UPDATE auth_accounts
+         SET branch_id = ?, branch_scope = ?, subject = COALESCE(?, subject), permissions_json = ?,
+             account_status = ?, token_version = token_version + ?, updated_at = ?
+         WHERE uid = ?`
+      )
+      .run(nextBranch, nextBranch, subject ? subject.slice(0, 100) : null, nextPermsJson, nextStatus, bump, now, uid);
+
+    store.writeAuditLog({
+      actorUid: req.authCtx!.uid,
+      actorRole: req.authCtx!.role,
+      action: nextStatus === 'suspended' ? 'STAFF_SUSPENDED' : 'STAFF_UPDATED',
+      targetPath: `staff/${uid}`,
+      branchId: nextBranch,
+      details: `Updated ${existing.role} (${nextStatus}, branch: ${nextBranch}).`,
+    });
+
+    const updated = store.getAccountByUid(uid)!;
+    return res.json({
+      updated: true,
+      staff: {
+        ...sanitizeAccount(updated),
+        hasPasswordSet: Boolean(updated.password_hash),
+        passwordUpdatedAt: updated.password_updated_at || null,
+      },
+    });
+  });
+
+  app.get('/api/admin/backup', requireAdmin, (req: AuthedRequest, res) => {
+    const backup = store.exportSafeDatabaseBackup();
+    store.writeAuditLog({
+      actorUid: req.authCtx!.uid,
+      actorRole: req.authCtx!.role,
+      action: 'DATABASE_BACKUP_EXPORTED',
+      targetPath: 'admin/backup',
+      branchId: 'all',
+      details: `Exported safe JSON snapshot (${Object.keys(backup.tables).length} tables).`,
+    });
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    res.setHeader('Content-Disposition', `attachment; filename="eri-backup-${dateStamp}.json"`);
+    return res.json(backup);
+  });
+
+  // =========================================================================
+  // PHASE 3: ANALYTICS, ROLE WORKSPACES & REAL ATTENDANCE PERSISTENCE
+  // =========================================================================
+
+  app.get('/api/admin/analytics', requireAdminOrManager, (req: AuthedRequest, res) => {
+    const branchScope: ServerBranchScope =
+      req.authCtx!.role === 'admin' || req.authCtx!.branchScope === 'all' ? 'all' : req.authCtx!.branchId;
+    const rawFilter = typeof req.query.branchId === 'string' ? req.query.branchId.trim() : 'all';
+    const filterBranch =
+      rawFilter === 'sobhan' || rawFilter === 'allalpatti' || rawFilter === 'online-global'
+        ? (rawFilter as ServerBranchId)
+        : 'all';
+    if (branchScope !== 'all' && filterBranch !== 'all' && filterBranch !== branchScope) {
+      return res.status(403).json({ error: 'Branch Manager analytics access is restricted to your assigned branch.' });
+    }
+    const analytics = store.getAdminAnalytics(branchScope, filterBranch);
+    return res.json(analytics);
+  });
+
+  app.get('/api/teacher/dashboard', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    if (req.authCtx!.role === 'teacher' && !hasPermission(req.authCtx, 'view_assigned_students')) {
+      return res.status(403).json({ error: 'Your account lacks view_assigned_students permission.' });
+    }
+    const payload = store.getTeacherDashboard(
+      req.authCtx!.uid,
+      req.authCtx!.branchId,
+      req.authCtx!.role,
+      req.authCtx!.branchScope
+    );
+    return res.json(payload);
+  });
+
+  app.get('/api/student/dashboard', requireAuth, (req: AuthedRequest, res) => {
+    const requestedStudentId = typeof req.query.studentId === 'string' ? req.query.studentId.trim() : '';
+    const isAdminOrManager = req.authCtx!.role === 'admin' || req.authCtx!.role === 'branch_manager';
+
+    if (requestedStudentId && !isAdminOrManager) {
+      const ownDash = store.getStudentDashboard(req.authCtx!.uid, false);
+      if (!ownDash || requestedStudentId !== ownDash.profile.studentId) {
+        return res.status(403).json({ error: 'Students can only access their own dashboard.' });
+      }
+      return res.json(ownDash);
+    }
+
+    const useStudentId = Boolean(requestedStudentId && isAdminOrManager);
+    const dashboard = store.getStudentDashboard(useStudentId ? requestedStudentId : req.authCtx!.uid, useStudentId);
+    if (!dashboard) {
+      return res.status(404).json({ error: 'Student dashboard profile not found.' });
+    }
+    if (
+      req.authCtx!.role === 'branch_manager' &&
+      req.authCtx!.branchScope !== 'all' &&
+      dashboard.profile.branchId !== req.authCtx!.branchId
+    ) {
+      return res.status(403).json({ error: 'Branch Manager access is restricted to your assigned branch.' });
+    }
+    return res.json(dashboard);
+  });
+
+  app.get('/api/attendance', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    const branchScope: ServerBranchScope =
+      req.authCtx!.role === 'admin' || req.authCtx!.branchScope === 'all' ? 'all' : req.authCtx!.branchId;
+    const requestedBranch = typeof req.query.branchId === 'string' ? req.query.branchId.trim() : '';
+    if (
+      branchScope !== 'all' &&
+      requestedBranch &&
+      requestedBranch !== 'all' &&
+      requestedBranch !== branchScope
+    ) {
+      return res.status(403).json({ error: 'Attendance access is restricted to your assigned branch.' });
+    }
+    const batchId = typeof req.query.batchId === 'string' ? req.query.batchId.trim() : undefined;
+    const dateKey = typeof req.query.dateKey === 'string' ? req.query.dateKey.trim() : undefined;
+    const effectiveScope: ServerBranchScope =
+      branchScope === 'all' &&
+      (requestedBranch === 'sobhan' || requestedBranch === 'allalpatti' || requestedBranch === 'online-global')
+        ? (requestedBranch as ServerBranchId)
+        : branchScope;
+    const records = store.listAttendanceRecords({ branchScope: effectiveScope, batchId, dateKey });
+    const total = records.length;
+    const present = records.filter((r) => r.status === 'Present').length;
+    const absent = records.filter((r) => r.status === 'Absent').length;
+    const late = records.filter((r) => r.status === 'Late').length;
+    const excused = records.filter((r) => r.status === 'Excused').length;
+    return res.json({
+      dateKey: dateKey || null,
+      batchId: batchId || 'all',
+      records,
+      summary: {
+        total,
+        present,
+        absent,
+        late,
+        excused,
+        ratePct: total > 0 ? Math.round(((present + late) / total) * 1000) / 10 : null,
+      },
+    });
+  });
+
+  app.post('/api/attendance', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    try {
+      const body = (req.body || {}) as {
+        dateKey?: string;
+        batchId?: string;
+        branchId?: string;
+        records?: Array<{
+          studentId?: string;
+          studentUid?: string | null;
+          studentName?: string;
+          status?: string;
+          remarks?: string;
+        }>;
+      };
+      const dateKey = String(body.dateKey || store.nowIso().slice(0, 10)).trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
+        return res.status(400).json({ error: 'dateKey must be formatted as YYYY-MM-DD.' });
+      }
+      const batchId = String(body.batchId || '').trim();
+      if (!batchId) {
+        return res.status(400).json({ error: 'batchId is required.' });
+      }
+      const staffScope: ServerBranchScope =
+        req.authCtx!.role === 'admin' || req.authCtx!.branchScope === 'all' ? 'all' : req.authCtx!.branchId;
+      const requestedBranch = String(body.branchId || req.authCtx!.branchId).trim();
+      if (
+        requestedBranch !== 'sobhan' &&
+        requestedBranch !== 'allalpatti' &&
+        requestedBranch !== 'online-global'
+      ) {
+        return res.status(400).json({ error: 'Valid branchId is required.' });
+      }
+      const targetBranch = requestedBranch as ServerBranchId;
+      if (staffScope !== 'all' && targetBranch !== staffScope) {
+        return res.status(403).json({ error: 'Cannot mark attendance for another branch.' });
+      }
+      if (!Array.isArray(body.records) || body.records.length === 0 || body.records.length > 200) {
+        return res.status(400).json({ error: 'Provide between 1 and 200 student attendance records.' });
+      }
+
+      const allowedStatuses = new Set(['Present', 'Absent', 'Late', 'Excused']);
+      const normalizedRecords = body.records.map((r) => {
+        const studentId = String(r.studentId || '').trim();
+        const studentName = String(r.studentName || '').trim();
+        const status = String(r.status || '').trim();
+        if (!studentId || !studentName) {
+          throw new Error('Each attendance record requires studentId and studentName.');
+        }
+        if (!allowedStatuses.has(status)) {
+          throw new Error(`Invalid attendance status "${status}".`);
+        }
+        const stuRow = store.db
+          .prepare('SELECT student_id, uid, branch_id FROM students WHERE student_id = ?')
+          .get(studentId) as { student_id: string; uid: string | null; branch_id: string } | undefined;
+        if (stuRow && staffScope !== 'all' && stuRow.branch_id !== staffScope) {
+          throw new Error(`Student ${studentId} does not belong to your assigned branch.`);
+        }
+        return {
+          studentId,
+          studentUid: r.studentUid ?? stuRow?.uid ?? null,
+          studentName,
+          status: status as 'Present' | 'Absent' | 'Late' | 'Excused',
+          remarks: r.remarks ? String(r.remarks).trim().slice(0, 200) : '',
+        };
+      });
+
+      const saved = store.upsertAttendanceRecords({
+        dateKey,
+        branchId: targetBranch,
+        batchId,
+        markedByUid: req.authCtx!.uid,
+        records: normalizedRecords,
+      });
+
+      store.writeAuditLog({
+        actorUid: req.authCtx!.uid,
+        actorRole: req.authCtx!.role,
+        action: 'ATTENDANCE_MARKED',
+        targetPath: `attendance/${dateKey}/${batchId}`,
+        branchId: targetBranch,
+        details: `Marked ${normalizedRecords.length} student attendance records (${saved.summary.present} P, ${saved.summary.absent} A, ${saved.summary.late} L).`,
+      });
+
+      return res.json({ saved: true, ...saved });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to save attendance.';
+      const status = msg.includes('does not belong') ? 403 : 400;
+      return res.status(status).json({ error: msg });
+    }
   });
 
   // =========================================================================
@@ -3673,6 +5520,1337 @@ Provide 3 concrete, explainable study recommendations linking weak topics to rev
         error: 'Failed calling WhatsApp Business Cloud API.',
         details: err instanceof Error ? err.message : String(err),
       });
+    }
+  });
+
+  // =========================================================================
+  // PHASE 4: 6-TYPE QUESTION BANK, BULK IMPORTER & DUAL-MODE CBT ENGINE
+  // =========================================================================
+
+  app.get('/api/question-bank', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    const q = req.query as Record<string, string | undefined>;
+    const questions = store.listQuestionBank({
+      subject: q.subject,
+      classLevel: q.classLevel,
+      board: q.board,
+      questionType: q.questionType,
+      difficulty: q.difficulty,
+      collectionTag: q.collectionTag,
+      status: q.status,
+      search: q.search,
+    });
+    return res.json({ questions });
+  });
+
+  app.post('/api/question-bank', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      if (!String(body.prompt || '').trim()) {
+        return res.status(400).json({ error: 'Question prompt is required.' });
+      }
+      if (body.diagramUrl && !isSafePublicUrlOrAssetPath(String(body.diagramUrl))) {
+        return res.status(400).json({ error: 'Invalid diagram URL.' });
+      }
+      const question = store.createQuestionBankItem(
+        {
+          questionType: String(body.questionType || 'mcq'),
+          subject: String(body.subject || 'Science'),
+          classLevel: String(body.classLevel || 'Class 10'),
+          board: String(body.board || 'CBSE'),
+          chapter: String(body.chapter || ''),
+          topic: String(body.topic || 'Core Concepts'),
+          difficulty: String(body.difficulty || 'Medium'),
+          marks: Number(body.marks ?? 1),
+          negativeMarks: Number(body.negativeMarks ?? 0.25),
+          collectionTag: String(body.collectionTag || ''),
+          prompt: String(body.prompt || ''),
+          diagramUrl: String(body.diagramUrl || ''),
+          equationLatex: String(body.equationLatex || ''),
+          options: Array.isArray(body.options) ? body.options.map(String) : undefined,
+          matchPairs: Array.isArray(body.matchPairs)
+            ? (body.matchPairs as Array<{ left: string; right: string }>)
+            : undefined,
+          correctAnswer: String(body.correctAnswer || ''),
+          explanation: String(body.explanation || ''),
+          rubric: String(body.rubric || ''),
+          source: (body.source as 'manual' | 'csv_import' | 'ai_generated') || 'manual',
+          status: (body.status as 'approved' | 'draft' | 'archived') || 'approved',
+        },
+        req.authCtx!.uid
+      );
+      store.writeAuditLog({
+        actorUid: req.authCtx!.uid,
+        actorRole: req.authCtx!.role,
+        action: 'QUESTION_CREATED',
+        targetPath: `questionBank/${question.questionId}`,
+        branchId: req.authCtx!.branchId,
+        details: `${question.questionType} (${question.subject})`,
+      });
+      return res.status(201).json({ created: true, question });
+    } catch (err) {
+      const sc = (err as { statusCode?: number })?.statusCode || 400;
+      return res.status(sc).json({ error: err instanceof Error ? err.message : 'Unable to create question.' });
+    }
+  });
+
+  app.post('/api/question-bank/import', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    try {
+      const body = req.body as { csvText?: string; questions?: Array<Record<string, unknown>> };
+      if (!body.csvText && (!Array.isArray(body.questions) || body.questions.length === 0)) {
+        return res.status(400).json({ error: 'Provide csvText (CSV/TSV) or a non-empty questions array.' });
+      }
+      const bulkInput: string | Array<Record<string, unknown>> = body.csvText
+        ? String(body.csvText)
+        : (body.questions || []).map((item) => ({
+            questionType: String(item.questionType || item.type || 'mcq'),
+            subject: String(item.subject || 'Science'),
+            classLevel: String(item.classLevel || 'Class 10'),
+            board: String(item.board || 'CBSE'),
+            chapter: String(item.chapter || ''),
+            topic: String(item.topic || 'Core Concepts'),
+            difficulty: String(item.difficulty || 'Medium'),
+            marks: item.marks !== undefined ? Number(item.marks) : 1,
+            negativeMarks: item.negativeMarks !== undefined ? Number(item.negativeMarks) : 0.25,
+            collectionTag: String(item.collectionTag || ''),
+            prompt: String(item.prompt || ''),
+            diagramUrl: String(item.diagramUrl || ''),
+            equationLatex: String(item.equationLatex || ''),
+            options: Array.isArray(item.options) ? item.options.map(String) : undefined,
+            matchPairs: Array.isArray(item.matchPairs)
+              ? (item.matchPairs as Array<{ left: string; right: string }>)
+              : undefined,
+            correctAnswer:
+              item.correctAnswer !== undefined
+                ? String(item.correctAnswer)
+                : item.correctIdx !== undefined
+                ? String(item.correctIdx)
+                : '',
+            explanation: String(item.explanation || ''),
+            rubric: String(item.rubric || ''),
+            source: (item.source as 'manual' | 'csv_import' | 'ai_generated') || 'csv_import',
+            status: (item.status as 'approved' | 'draft' | 'archived') || 'approved',
+          }));
+      const result = store.importQuestionBankBulk(bulkInput, req.authCtx!.uid);
+      store.writeAuditLog({
+        actorUid: req.authCtx!.uid,
+        actorRole: req.authCtx!.role,
+        action: 'QUESTION_BANK_BULK_IMPORTED',
+        targetPath: 'questionBank/import',
+        branchId: req.authCtx!.branchId,
+        details: `Imported ${result.importedCount} question(s); errors: ${result.errors.length}.`,
+      });
+      return res.status(201).json(result);
+    } catch (err) {
+      const sc = (err as { statusCode?: number })?.statusCode || 400;
+      return res.status(sc).json({ error: err instanceof Error ? err.message : 'Bulk import failed.' });
+    }
+  });
+
+  app.patch('/api/question-bank/:questionId', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    const { questionId } = req.params;
+    const body = req.body as Record<string, unknown>;
+    if (body.diagramUrl && !isSafePublicUrlOrAssetPath(String(body.diagramUrl))) {
+      return res.status(400).json({ error: 'Invalid diagram URL.' });
+    }
+    const updated = store.updateQuestionBankItem(questionId, body as Parameters<EriServerStore['updateQuestionBankItem']>[1]);
+    if (!updated) return res.status(404).json({ error: 'Question not found.' });
+    return res.json({ updated: true, question: updated });
+  });
+
+  app.delete('/api/question-bank/:questionId', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    const deleted = store.deleteQuestionBankItem(req.params.questionId);
+    if (!deleted) return res.status(404).json({ error: 'Question not found.' });
+    store.writeAuditLog({
+      actorUid: req.authCtx!.uid,
+      actorRole: req.authCtx!.role,
+      action: 'QUESTION_DELETED',
+      targetPath: `questionBank/${req.params.questionId}`,
+      branchId: req.authCtx!.branchId,
+    });
+    return res.json({ deleted: true });
+  });
+
+  app.get('/api/exams', requireAuth, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const mode = req.query.mode ? String(req.query.mode) : undefined;
+    const subject = req.query.subject ? String(req.query.subject) : undefined;
+    const exams = store.listExams({
+      role: ctx.role,
+      branchId: ctx.branchId,
+      branchScope: ctx.branchScope,
+      mode,
+      subject,
+    });
+    return res.json({ exams });
+  });
+
+  app.post('/api/exams', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    try {
+      const ctx = req.authCtx!;
+      const body = req.body as Record<string, unknown>;
+      const title = String(body.title || '').trim();
+      if (!title) return res.status(400).json({ error: 'Exam title is required.' });
+      const requestedBranch = body.branchId ? String(body.branchId) : ctx.branchId;
+      if (ctx.role === 'branch_manager' && ctx.branchScope !== 'all' && requestedBranch !== ctx.branchId) {
+        return res.status(403).json({ error: 'Branch managers can only publish exams for their assigned branch.' });
+      }
+      const exam = store.createExam(
+        {
+          title,
+          mode: body.mode === 'live_test' ? 'live_test' : 'practice',
+          branchId: requestedBranch === 'all' ? 'all' : toSafeBranch(requestedBranch),
+          classLevel: String(body.classLevel || 'Class 10'),
+          board: String(body.board || 'CBSE'),
+          batchId: String(body.batchId || 'all'),
+          subject: String(body.subject || 'Science'),
+          durationMinutes: Number(body.durationMinutes || 30),
+          totalMarks: body.totalMarks !== undefined ? Number(body.totalMarks) : undefined,
+          negativeMarking: Boolean(body.negativeMarking),
+          randomizeQuestions: body.randomizeQuestions !== undefined ? Boolean(body.randomizeQuestions) : true,
+          questionIds: Array.isArray(body.questionIds) ? body.questionIds.map(String) : [],
+          publishStatus: body.publishStatus === 'draft' ? 'draft' : 'published',
+          startsAt: body.startsAt ? String(body.startsAt) : null,
+          endsAt: body.endsAt ? String(body.endsAt) : null,
+          showAnswersAfterClose: body.showAnswersAfterClose !== undefined ? Boolean(body.showAnswersAfterClose) : true,
+        },
+        ctx.uid
+      );
+      store.writeAuditLog({
+        actorUid: ctx.uid,
+        actorRole: ctx.role,
+        action: 'EXAM_CREATED',
+        targetPath: `exams/${exam.examId}`,
+        branchId: exam.branchId,
+        details: `${exam.title} (${exam.mode})`,
+      });
+      return res.status(201).json({ created: true, exam });
+    } catch (err) {
+      const sc = (err as { statusCode?: number })?.statusCode || 400;
+      return res.status(sc).json({ error: err instanceof Error ? err.message : 'Unable to create exam.' });
+    }
+  });
+
+  app.patch('/api/exams/:examId', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const body = req.body as Record<string, unknown>;
+    if (
+      ctx.role === 'branch_manager' &&
+      ctx.branchScope !== 'all' &&
+      body.branchId &&
+      String(body.branchId) !== ctx.branchId
+    ) {
+      return res.status(403).json({ error: 'Cross-branch exam update denied.' });
+    }
+    const exam = store.updateExam(req.params.examId, body as Parameters<EriServerStore['updateExam']>[1]);
+    if (!exam) return res.status(404).json({ error: 'Exam not found.' });
+    return res.json({ updated: true, exam });
+  });
+
+  app.delete('/api/exams/:examId', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    const deleted = store.deleteExam(req.params.examId);
+    if (!deleted) return res.status(404).json({ error: 'Exam not found.' });
+    return res.json({ deleted: true });
+  });
+
+  app.post('/api/exams/:examId/start', requireAuth, (req: AuthedRequest, res) => {
+    try {
+      const ctx = req.authCtx!;
+      const result = store.startExamAttempt(req.params.examId, {
+        uid: ctx.uid,
+        studentId: ctx.studentId ?? null,
+        displayName: ctx.displayName,
+        role: ctx.role,
+        branchId: ctx.branchId,
+      });
+      return res.json(result);
+    } catch (err) {
+      const sc = (err as { statusCode?: number })?.statusCode || 400;
+      return res.status(sc).json({ error: err instanceof Error ? err.message : 'Unable to start exam attempt.' });
+    }
+  });
+
+  app.post('/api/exams/attempts/:attemptId/check', requireAuth, (req: AuthedRequest, res) => {
+    try {
+      const ctx = req.authCtx!;
+      const { questionId, answer } = req.body as { questionId?: string; answer?: unknown };
+      if (!questionId) return res.status(400).json({ error: 'questionId is required.' });
+      const result = store.checkPracticeQuestion(req.params.attemptId, { uid: ctx.uid, role: ctx.role }, questionId, answer);
+      return res.json(result);
+    } catch (err) {
+      const sc = (err as { statusCode?: number })?.statusCode || 400;
+      return res.status(sc).json({ error: err instanceof Error ? err.message : 'Practice check failed.' });
+    }
+  });
+
+  app.post('/api/exams/attempts/:attemptId/submit', requireAuth, (req: AuthedRequest, res) => {
+    try {
+      const ctx = req.authCtx!;
+      const body = req.body as {
+        answers?: Record<string, unknown>;
+        markedReview?: string[];
+        integrityCount?: number;
+        autoSubmitted?: boolean;
+      };
+      const result = store.submitExamAttempt(req.params.attemptId, { uid: ctx.uid, role: ctx.role }, body || {});
+      store.writeAuditLog({
+        actorUid: ctx.uid,
+        actorRole: ctx.role,
+        action: 'EXAM_ATTEMPT_SUBMITTED',
+        targetPath: `examAttempts/${req.params.attemptId}`,
+        branchId: ctx.branchId,
+        details: `Score ${result.attempt.totalScore}/${result.attempt.maxScore} (${result.attempt.evaluationStatus})`,
+      });
+      return res.json(result);
+    } catch (err) {
+      const sc = (err as { statusCode?: number })?.statusCode || 400;
+      return res.status(sc).json({ error: err instanceof Error ? err.message : 'Submission failed.' });
+    }
+  });
+
+  app.get('/api/exams/attempts', requireAuth, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const attempts = store.listExamAttempts(
+      { uid: ctx.uid, role: ctx.role, branchId: ctx.branchId, branchScope: ctx.branchScope },
+      {
+        examId: req.query.examId ? String(req.query.examId) : undefined,
+        studentUid: req.query.studentUid ? String(req.query.studentUid) : undefined,
+        evaluationStatus: req.query.evaluationStatus ? String(req.query.evaluationStatus) : undefined,
+      }
+    );
+    return res.json({ attempts });
+  });
+
+  app.get('/api/exams/attempts/:attemptId', requireAuth, (req: AuthedRequest, res) => {
+    try {
+      const ctx = req.authCtx!;
+      const details = store.getAttemptReviewDetails(req.params.attemptId, {
+        uid: ctx.uid,
+        role: ctx.role,
+        branchId: ctx.branchId,
+        branchScope: ctx.branchScope,
+      });
+      if (!details) return res.status(404).json({ error: 'Exam attempt not found.' });
+      return res.json(details);
+    } catch (err) {
+      const sc = (err as { statusCode?: number })?.statusCode || 400;
+      return res.status(sc).json({ error: err instanceof Error ? err.message : 'Unable to fetch attempt report.' });
+    }
+  });
+
+  app.post('/api/exams/attempts/:attemptId/grade', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    try {
+      const ctx = req.authCtx!;
+      const { grades } = req.body as { grades?: Record<string, { marks: number; feedback?: string }> };
+      if (!grades || typeof grades !== 'object' || Object.keys(grades).length === 0) {
+        return res.status(400).json({ error: 'Provide subjective question grades map.' });
+      }
+      const result = store.gradeExamAttempt(
+        req.params.attemptId,
+        { uid: ctx.uid, role: ctx.role, branchId: ctx.branchId, branchScope: ctx.branchScope },
+        grades
+      );
+      store.writeAuditLog({
+        actorUid: ctx.uid,
+        actorRole: ctx.role,
+        action: 'EXAM_ATTEMPT_GRADED',
+        targetPath: `examAttempts/${req.params.attemptId}`,
+        branchId: ctx.branchId,
+        details: `Total updated to ${result.attempt.totalScore}/${result.attempt.maxScore}`,
+      });
+      return res.json({ graded: true, ...result });
+    } catch (err) {
+      const sc = (err as { statusCode?: number })?.statusCode || 400;
+      return res.status(sc).json({ error: err instanceof Error ? err.message : 'Unable to grade attempt.' });
+    }
+  });
+
+  // =========================================================================
+  // PHASE 5: LIVE CLASSES, WHITEBOARD, TIMETABLE, LMS & ASSIGNMENTS ROUTES
+  // =========================================================================
+
+  app.get('/api/live-classes', requireAuth, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const sessions = store.listLiveClasses(
+      { role: ctx.role, branchId: ctx.branchId, branchScope: ctx.branchScope },
+      {
+        status: req.query.status ? String(req.query.status) : undefined,
+        subject: req.query.subject ? String(req.query.subject) : undefined,
+      }
+    );
+    return res.json({ sessions });
+  });
+
+  app.post('/api/live-classes', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    try {
+      const ctx = req.authCtx!;
+      const body = req.body as Record<string, unknown>;
+      const title = String(body.title || '').trim();
+      if (!title) return res.status(400).json({ error: 'Live class title is required.' });
+      const requestedBranch = body.branchId ? String(body.branchId) : ctx.branchId;
+      if (ctx.role === 'branch_manager' && ctx.branchScope !== 'all' && requestedBranch !== ctx.branchId) {
+        return res.status(403).json({ error: 'Branch managers can only schedule classes in their branch.' });
+      }
+      const meetingUrl = String(body.meetingUrl || '').trim();
+      if (meetingUrl && !isSafePublicUrlOrAssetPath(meetingUrl)) {
+        return res.status(400).json({ error: 'Invalid meeting URL.' });
+      }
+      const session = store.createLiveClass(
+        {
+          title,
+          branchId: requestedBranch === 'all' ? 'all' : toSafeBranch(requestedBranch),
+          batchId: String(body.batchId || 'all'),
+          classLevel: String(body.classLevel || 'Class 12'),
+          board: String(body.board || 'All'),
+          subject: String(body.subject || 'Science'),
+          teacherUid: body.teacherUid ? String(body.teacherUid) : ctx.uid,
+          teacherName: String(body.teacherName || ctx.displayName || 'ERI Faculty'),
+          scheduledAt: String(body.scheduledAt || new Date().toISOString()),
+          durationMinutes: Number(body.durationMinutes || 60),
+          status:
+            body.status === 'live' || body.status === 'ended' ? body.status : 'scheduled',
+          mode:
+            body.mode === 'external' || body.mode === 'whiteboard_only' ? body.mode : 'livekit',
+          meetingUrl,
+          simulationId: body.simulationId ? String(body.simulationId) : null,
+          published: body.published !== undefined ? Boolean(body.published) : true,
+        },
+        ctx.uid
+      );
+      store.writeAuditLog({
+        actorUid: ctx.uid,
+        actorRole: ctx.role,
+        action: 'LIVE_CLASS_CREATED',
+        targetPath: `liveClasses/${session.sessionId}`,
+        branchId: session.branchId === 'all' ? ctx.branchId : session.branchId,
+        details: `${session.title} (${session.status})`,
+      });
+      return res.status(201).json({ created: true, session });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to create live class.' });
+    }
+  });
+
+  app.patch('/api/live-classes/:sessionId', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const body = req.body as Record<string, unknown>;
+    if (
+      ctx.role === 'branch_manager' &&
+      ctx.branchScope !== 'all' &&
+      body.branchId &&
+      String(body.branchId) !== ctx.branchId
+    ) {
+      return res.status(403).json({ error: 'Cross-branch live class update denied.' });
+    }
+    if (body.meetingUrl && !isSafePublicUrlOrAssetPath(String(body.meetingUrl))) {
+      return res.status(400).json({ error: 'Invalid meeting URL.' });
+    }
+    const patch = { ...body } as Record<string, unknown>;
+    if (body.branchId) {
+      patch.branchId = String(body.branchId) === 'all' ? 'all' : toSafeBranch(String(body.branchId));
+    }
+    const session = store.updateLiveClass(
+      req.params.sessionId,
+      patch as Parameters<EriServerStore['updateLiveClass']>[1]
+    );
+    if (!session) return res.status(404).json({ error: 'Live class session not found.' });
+    store.writeAuditLog({
+      actorUid: ctx.uid,
+      actorRole: ctx.role,
+      action: 'LIVE_CLASS_UPDATED',
+      targetPath: `liveClasses/${session.sessionId}`,
+      branchId: ctx.branchId,
+      details: `${session.title} -> ${session.status}`,
+    });
+    return res.json({ updated: true, session });
+  });
+
+  app.delete('/api/live-classes/:sessionId', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    const deleted = store.deleteLiveClass(req.params.sessionId);
+    if (!deleted) return res.status(404).json({ error: 'Live class session not found.' });
+    return res.json({ deleted: true });
+  });
+
+  app.get('/api/live-classes/:sessionId/whiteboard', requireAuth, (req: AuthedRequest, res) => {
+    const whiteboard = store.getWhiteboard(req.params.sessionId);
+    return res.json({ whiteboard });
+  });
+
+  app.put('/api/live-classes/:sessionId/whiteboard', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    try {
+      const ctx = req.authCtx!;
+      const body = req.body as {
+        pages?: Array<{ pageId: string; title: string; background: string; strokes: unknown[] }>;
+        currentPage?: number;
+        snapshotDataUrl?: string | null;
+      };
+      const whiteboard = store.saveWhiteboard(
+        req.params.sessionId,
+        Array.isArray(body.pages) ? body.pages : [],
+        Number(body.currentPage || 0),
+        body.snapshotDataUrl,
+        ctx.uid
+      );
+      return res.json({ saved: true, whiteboard });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to save whiteboard.' });
+    }
+  });
+
+  app.get('/api/live-classes/:sessionId/messages', requireAuth, (req: AuthedRequest, res) => {
+    const messages = store.listLiveMessages(req.params.sessionId);
+    return res.json({ messages });
+  });
+
+  app.post('/api/live-classes/:sessionId/messages', requireAuth, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const body = req.body as { body?: string; messageType?: 'chat' | 'hand_raise' | 'system' };
+    const text = String(body.body || '').trim();
+    if (!text && body.messageType !== 'hand_raise') {
+      return res.status(400).json({ error: 'Message body is required.' });
+    }
+    const message = store.postLiveMessage(req.params.sessionId, {
+      senderUid: ctx.uid,
+      senderName: ctx.displayName,
+      senderRole: ctx.role,
+      messageType: body.messageType || 'chat',
+      body: text || `${ctx.displayName} raised a hand for doubt clearance.`,
+    });
+    return res.status(201).json({ created: true, message });
+  });
+
+  app.get('/api/live-classes/:sessionId/attendance', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    const attendance = store.listLiveAttendance(req.params.sessionId);
+    return res.json({ attendance });
+  });
+
+  app.post('/api/live-classes/:sessionId/attendance', requireAuth, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const body = (req.body || {}) as { status?: string };
+    const attendance = store.recordLiveAttendance(req.params.sessionId, {
+      userUid: ctx.uid,
+      studentId: ctx.studentId ?? null,
+      userName: ctx.displayName,
+      role: ctx.role,
+      status: body.status || 'Present',
+    });
+    return res.status(201).json({ recorded: true, attendance });
+  });
+
+  app.get('/api/timetable', requireAuth, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const slots = store.listTimetableSlots(
+      { role: ctx.role, branchId: ctx.branchId, branchScope: ctx.branchScope },
+      {
+        branchId: req.query.branchId ? String(req.query.branchId) : undefined,
+        batchId: req.query.batchId ? String(req.query.batchId) : undefined,
+        classLevel: req.query.classLevel ? String(req.query.classLevel) : undefined,
+      }
+    );
+    return res.json({ slots });
+  });
+
+  app.post('/api/timetable', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const body = req.body as Record<string, unknown>;
+    const batchId = String(body.batchId || '').trim();
+    const subject = String(body.subject || '').trim();
+    const dayOfWeek = String(body.dayOfWeek || '').trim();
+    const startTimeIst = String(body.startTimeIst || '').trim();
+    const endTimeIst = String(body.endTimeIst || '').trim();
+    if (!batchId || !subject || !dayOfWeek || !startTimeIst || !endTimeIst) {
+      return res.status(400).json({ error: 'batchId, subject, dayOfWeek, startTimeIst, and endTimeIst are required.' });
+    }
+    const requestedBranch = body.branchId ? String(body.branchId) : ctx.branchId;
+    if (ctx.role === 'branch_manager' && ctx.branchScope !== 'all' && requestedBranch !== ctx.branchId) {
+      return res.status(403).json({ error: 'Cross-branch timetable creation denied.' });
+    }
+    const slot = store.createTimetableSlot({
+      branchId: requestedBranch === 'all' ? 'all' : toSafeBranch(requestedBranch),
+      batchId,
+      classLevel: String(body.classLevel || 'Class 12'),
+      subject,
+      teacherUid: body.teacherUid ? String(body.teacherUid) : ctx.uid,
+      teacherName: String(body.teacherName || ctx.displayName),
+      dayOfWeek,
+      startTimeIst,
+      endTimeIst,
+      roomOrLink: String(body.roomOrLink || ''),
+    });
+    store.writeAuditLog({
+      actorUid: ctx.uid,
+      actorRole: ctx.role,
+      action: 'TIMETABLE_SLOT_CREATED',
+      targetPath: `timetable/${slot.slotId}`,
+      branchId: ctx.branchId,
+      details: `${slot.batchId} • ${slot.subject} (${slot.dayOfWeek})`,
+    });
+    return res.status(201).json({ created: true, slot });
+  });
+
+  app.patch('/api/timetable/:slotId', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    const slot = store.updateTimetableSlot(
+      req.params.slotId,
+      req.body as Parameters<EriServerStore['updateTimetableSlot']>[1]
+    );
+    if (!slot) return res.status(404).json({ error: 'Timetable slot not found.' });
+    return res.json({ updated: true, slot });
+  });
+
+  app.delete('/api/timetable/:slotId', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    const deleted = store.deleteTimetableSlot(req.params.slotId);
+    if (!deleted) return res.status(404).json({ error: 'Timetable slot not found.' });
+    return res.json({ deleted: true });
+  });
+
+  app.get('/api/materials', requireAuth, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const materials = store.listStudyMaterials(
+      { role: ctx.role, branchId: ctx.branchId, branchScope: ctx.branchScope },
+      {
+        classLevel: req.query.classLevel ? String(req.query.classLevel) : undefined,
+        subject: req.query.subject ? String(req.query.subject) : undefined,
+        materialType: req.query.materialType ? String(req.query.materialType) : undefined,
+        search: req.query.search ? String(req.query.search) : undefined,
+      }
+    );
+    return res.json({ materials });
+  });
+
+  app.post('/api/materials', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const body = req.body as Record<string, unknown>;
+    const title = String(body.title || '').trim();
+    if (!title) return res.status(400).json({ error: 'Material title is required.' });
+    const fileUrl = String(body.fileUrl || '').trim();
+    if (fileUrl && !isSafePublicUrlOrAssetPath(fileUrl)) {
+      return res.status(400).json({ error: 'Invalid file URL.' });
+    }
+    const requestedBranch = body.branchId ? String(body.branchId) : 'all';
+    const material = store.createStudyMaterial(
+      {
+        title,
+        branchId: requestedBranch === 'all' ? 'all' : toSafeBranch(requestedBranch),
+        classLevel: String(body.classLevel || 'Class 12'),
+        board: String(body.board || 'All'),
+        batchId: String(body.batchId || 'all'),
+        subject: String(body.subject || 'Biology'),
+        chapter: String(body.chapter || ''),
+        materialType:
+          body.materialType === 'JPG Diagram' || body.materialType === 'Worksheet'
+            ? body.materialType
+            : 'PDF Notes',
+        fileUrl,
+        fileDataUrl: body.fileDataUrl ? String(body.fileDataUrl) : null,
+        mimeType: body.mimeType ? String(body.mimeType) : null,
+        fileSizeLabel: String(body.fileSizeLabel || '1.4 MB'),
+        pagesLabel: String(body.pagesLabel || '12 Pages'),
+        previewText: String(body.previewText || ''),
+        publishStatus: body.publishStatus === 'draft' ? 'draft' : 'published',
+      },
+      ctx.uid,
+      ctx.displayName
+    );
+    store.writeAuditLog({
+      actorUid: ctx.uid,
+      actorRole: ctx.role,
+      action: 'STUDY_MATERIAL_CREATED',
+      targetPath: `studyMaterials/${material.materialId}`,
+      branchId: ctx.branchId,
+      details: `${material.title} (${material.materialType})`,
+    });
+    return res.status(201).json({ created: true, material });
+  });
+
+  app.patch('/api/materials/:materialId', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    const material = store.updateStudyMaterial(
+      req.params.materialId,
+      req.body as Parameters<EriServerStore['updateStudyMaterial']>[1]
+    );
+    if (!material) return res.status(404).json({ error: 'Study material not found.' });
+    return res.json({ updated: true, material });
+  });
+
+  app.delete('/api/materials/:materialId', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    const deleted = store.deleteStudyMaterial(req.params.materialId);
+    if (!deleted) return res.status(404).json({ error: 'Study material not found.' });
+    return res.json({ deleted: true });
+  });
+
+  app.get('/api/videos', requireAuth, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const videos = store.listVideoLectures(
+      { uid: ctx.uid, role: ctx.role, branchId: ctx.branchId, branchScope: ctx.branchScope },
+      {
+        classLevel: req.query.classLevel ? String(req.query.classLevel) : undefined,
+        subject: req.query.subject ? String(req.query.subject) : undefined,
+        board: req.query.board ? String(req.query.board) : undefined,
+        search: req.query.search ? String(req.query.search) : undefined,
+      }
+    );
+    return res.json({ videos });
+  });
+
+  app.post('/api/videos', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const body = req.body as Record<string, unknown>;
+    const title = String(body.title || '').trim();
+    if (!title) return res.status(400).json({ error: 'Video lecture title is required.' });
+    const videoUrl = String(body.videoUrl || '').trim();
+    const thumbnailUrl = String(body.thumbnailUrl || '').trim();
+    if (videoUrl && !isSafePublicUrlOrAssetPath(videoUrl)) {
+      return res.status(400).json({ error: 'Invalid video URL.' });
+    }
+    if (thumbnailUrl && !isSafePublicUrlOrAssetPath(thumbnailUrl)) {
+      return res.status(400).json({ error: 'Invalid thumbnail URL.' });
+    }
+    const requestedBranch = body.branchId ? String(body.branchId) : 'all';
+    const video = store.createVideoLecture(
+      {
+        title,
+        branchId: requestedBranch === 'all' ? 'all' : toSafeBranch(requestedBranch),
+        classLevel: String(body.classLevel || 'Class 12'),
+        board: String(body.board || 'All'),
+        batchId: String(body.batchId || 'all'),
+        subject: String(body.subject || 'Biology'),
+        chapter: String(body.chapter || ''),
+        topic: String(body.topic || ''),
+        teacherName: body.teacherName ? String(body.teacherName) : ctx.displayName,
+        duration: String(body.duration || '25:00'),
+        videoUrl,
+        thumbnailUrl: thumbnailUrl || undefined,
+        objectives: Array.isArray(body.objectives) ? body.objectives.map(String) : [],
+        notesSummary: String(body.notesSummary || ''),
+        publishStatus: body.publishStatus === 'draft' ? 'draft' : 'published',
+      },
+      ctx.uid,
+      ctx.displayName
+    );
+    store.writeAuditLog({
+      actorUid: ctx.uid,
+      actorRole: ctx.role,
+      action: 'VIDEO_LECTURE_CREATED',
+      targetPath: `videoLectures/${video.videoId}`,
+      branchId: ctx.branchId,
+      details: video.title,
+    });
+    return res.status(201).json({ created: true, video });
+  });
+
+  app.delete('/api/videos/:videoId', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    const deleted = store.deleteVideoLecture(req.params.videoId);
+    if (!deleted) return res.status(404).json({ error: 'Video lecture not found.' });
+    return res.json({ deleted: true });
+  });
+
+  app.post('/api/videos/progress', requireAuth, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const body = req.body as { videoId?: string; progressPct?: number; bookmarked?: boolean; notes?: string };
+    const videoId = String(body.videoId || '').trim();
+    if (!videoId) return res.status(400).json({ error: 'videoId is required.' });
+    const progress = store.upsertVideoProgress(ctx.uid, videoId, {
+      progressPct: body.progressPct,
+      bookmarked: body.bookmarked,
+      notes: body.notes,
+    });
+    return res.json({ saved: true, progress });
+  });
+
+  app.get('/api/assignments', requireAuth, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const assignments = store.listAssignments(
+      { uid: ctx.uid, role: ctx.role, branchId: ctx.branchId, branchScope: ctx.branchScope },
+      {
+        subject: req.query.subject ? String(req.query.subject) : undefined,
+        batchId: req.query.batchId ? String(req.query.batchId) : undefined,
+      }
+    );
+    return res.json({ assignments });
+  });
+
+  app.post('/api/assignments', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const body = req.body as Record<string, unknown>;
+    const title = String(body.title || '').trim();
+    if (!title) return res.status(400).json({ error: 'Assignment title is required.' });
+    const attachmentUrl = String(body.attachmentUrl || '').trim();
+    if (attachmentUrl && !isSafePublicUrlOrAssetPath(attachmentUrl)) {
+      return res.status(400).json({ error: 'Invalid attachment URL.' });
+    }
+    const requestedBranch = body.branchId ? String(body.branchId) : 'all';
+    const assignment = store.createAssignment(
+      {
+        title,
+        description: String(body.description || ''),
+        branchId: requestedBranch === 'all' ? 'all' : toSafeBranch(requestedBranch),
+        classLevel: String(body.classLevel || 'Class 12'),
+        board: String(body.board || 'All'),
+        batchId: String(body.batchId || 'all'),
+        subject: String(body.subject || 'Science'),
+        dueDate: String(body.dueDate || ''),
+        maxMarks: body.maxMarks !== undefined ? Number(body.maxMarks) : 20,
+        attachmentUrl,
+        publishStatus: body.publishStatus === 'draft' ? 'draft' : 'published',
+      },
+      ctx.uid,
+      ctx.displayName
+    );
+    store.writeAuditLog({
+      actorUid: ctx.uid,
+      actorRole: ctx.role,
+      action: 'ASSIGNMENT_CREATED',
+      targetPath: `assignments/${assignment.assignmentId}`,
+      branchId: ctx.branchId,
+      details: assignment.title,
+    });
+    return res.status(201).json({ created: true, assignment });
+  });
+
+  app.delete('/api/assignments/:assignmentId', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    const deleted = store.deleteAssignment(req.params.assignmentId);
+    if (!deleted) return res.status(404).json({ error: 'Assignment not found.' });
+    return res.json({ deleted: true });
+  });
+
+  app.get('/api/assignments/:assignmentId/submissions', requireAuth, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const submissions = store.listAssignmentSubmissions(req.params.assignmentId, {
+      uid: ctx.uid,
+      role: ctx.role,
+    });
+    return res.json({ submissions });
+  });
+
+  app.post('/api/assignments/:assignmentId/submit', requireAuth, (req: AuthedRequest, res) => {
+    try {
+      const ctx = req.authCtx!;
+      const body = req.body as {
+        submissionText?: string;
+        attachmentUrl?: string;
+        attachmentDataUrl?: string | null;
+      };
+      const submissionText = String(body.submissionText || '').trim();
+      const attachmentUrl = String(body.attachmentUrl || '').trim();
+      if (attachmentUrl && !isSafePublicUrlOrAssetPath(attachmentUrl)) {
+        return res.status(400).json({ error: 'Invalid attachment URL.' });
+      }
+      if (!submissionText && !attachmentUrl && !body.attachmentDataUrl) {
+        return res.status(400).json({ error: 'Provide submission answer text or an attachment.' });
+      }
+      const submission = store.submitAssignment(
+        req.params.assignmentId,
+        { uid: ctx.uid, studentId: ctx.studentId ?? null, displayName: ctx.displayName },
+        {
+          submissionText,
+          attachmentUrl,
+          attachmentDataUrl: body.attachmentDataUrl || null,
+        }
+      );
+      store.writeAuditLog({
+        actorUid: ctx.uid,
+        actorRole: ctx.role,
+        action: 'ASSIGNMENT_SUBMITTED',
+        targetPath: `assignments/${req.params.assignmentId}/submissions/${submission.submissionId}`,
+        branchId: ctx.branchId,
+      });
+      return res.status(201).json({ submitted: true, submission });
+    } catch (err) {
+      const sc = (err as { statusCode?: number })?.statusCode || 400;
+      return res.status(sc).json({ error: err instanceof Error ? err.message : 'Unable to submit assignment.' });
+    }
+  });
+
+  app.post('/api/assignments/submissions/:submissionId/grade', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    try {
+      const ctx = req.authCtx!;
+      const body = req.body as { marksAwarded?: number; teacherFeedback?: string };
+      if (body.marksAwarded === undefined || !Number.isFinite(Number(body.marksAwarded)) || Number(body.marksAwarded) < 0) {
+        return res.status(400).json({ error: 'Provide valid non-negative marksAwarded.' });
+      }
+      const submission = store.gradeAssignmentSubmission(
+        req.params.submissionId,
+        { uid: ctx.uid },
+        {
+          marksAwarded: Number(body.marksAwarded),
+          teacherFeedback: body.teacherFeedback ? String(body.teacherFeedback) : '',
+        }
+      );
+      store.writeAuditLog({
+        actorUid: ctx.uid,
+        actorRole: ctx.role,
+        action: 'ASSIGNMENT_GRADED',
+        targetPath: `assignmentSubmissions/${submission.submissionId}`,
+        branchId: ctx.branchId,
+        details: `Awarded ${submission.marksAwarded}`,
+      });
+      return res.json({ graded: true, submission });
+    } catch (err) {
+      const sc = (err as { statusCode?: number })?.statusCode || 400;
+      return res.status(sc).json({ error: err instanceof Error ? err.message : 'Unable to grade submission.' });
+    }
+  });
+
+  // =========================================================================
+  // PHASE 6: 56 VIRTUAL SCIENCE & MATHEMATICS LAB SIMULATIONS
+  // =========================================================================
+
+  app.get('/api/simulations', requireAuth, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const result = store.listSimulations(
+      { role: ctx.role, uid: ctx.uid },
+      {
+        subject: typeof req.query.subject === 'string' ? req.query.subject : undefined,
+        classRange: typeof req.query.classRange === 'string' ? req.query.classRange : undefined,
+        board: typeof req.query.board === 'string' ? req.query.board : undefined,
+        mode: typeof req.query.mode === 'string' ? req.query.mode : undefined,
+        difficulty: typeof req.query.difficulty === 'string' ? req.query.difficulty : undefined,
+        search: typeof req.query.search === 'string' ? req.query.search : undefined,
+      }
+    );
+    return res.json(result);
+  });
+
+  app.post('/api/simulations', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    try {
+      const ctx = req.authCtx!;
+      const body = req.body as {
+        title?: string;
+        subject?: 'Physics' | 'Chemistry' | 'Biology' | 'Mathematics';
+        classRange?: string;
+        board?: string;
+        topic?: string;
+        difficulty?: 'Beginner' | 'Intermediate' | 'Advanced';
+        mode?: '2D' | '3D';
+        engineType?: string;
+        rendererKey?: string;
+        duration?: string;
+        description?: string;
+        formula?: string;
+        instructions?: string[];
+        conclusion?: string;
+        controls?: Array<{
+          key: string;
+          label: string;
+          min: number;
+          max: number;
+          step: number;
+          defaultValue: number;
+          unit: string;
+        }>;
+      };
+      const title = String(body.title || '').trim();
+      if (!title) {
+        return res.status(400).json({ error: 'Simulation title is required.' });
+      }
+      const subject = body.subject || 'Physics';
+      if (!['Physics', 'Chemistry', 'Biology', 'Mathematics'].includes(subject)) {
+        return res.status(400).json({ error: 'Invalid simulation subject.' });
+      }
+      const simulation = store.createSimulation({
+        title,
+        subject,
+        classRange: String(body.classRange || 'Class 10–12'),
+        board: body.board,
+        topic: body.topic,
+        difficulty: body.difficulty,
+        mode: body.mode,
+        engineType: body.engineType,
+        rendererKey: body.rendererKey,
+        duration: body.duration,
+        description: String(body.description || `Custom faculty ${subject} simulation.`),
+        formula: body.formula,
+        instructions: body.instructions,
+        conclusion: body.conclusion,
+        controls: body.controls,
+      });
+      store.writeAuditLog({
+        actorUid: ctx.uid,
+        actorRole: ctx.role,
+        action: 'SIMULATION_CREATED',
+        targetPath: `simulations/${simulation.simulationId}`,
+        branchId: ctx.branchId,
+        details: simulation.title,
+      });
+      return res.status(201).json({ created: true, simulation });
+    } catch (err) {
+      const sc = (err as { statusCode?: number })?.statusCode || 400;
+      return res.status(sc).json({ error: err instanceof Error ? err.message : 'Unable to register simulation.' });
+    }
+  });
+
+  app.get('/api/simulations/observations', requireAuth, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const simulationId = typeof req.query.simulationId === 'string' ? req.query.simulationId : undefined;
+    const observations = store.listSimulationObservations({ uid: ctx.uid, role: ctx.role }, simulationId);
+    return res.json({ observations });
+  });
+
+  app.post('/api/simulations/observations', requireAuth, (req: AuthedRequest, res) => {
+    try {
+      const ctx = req.authCtx!;
+      const body = req.body as {
+        simulationId?: string;
+        simId?: string;
+        observationText?: string;
+        parameters?: Record<string, number | string>;
+      };
+      const simulationId = String(body.simulationId || body.simId || '').trim();
+      const observationText = String(body.observationText || '').trim();
+      if (!simulationId || !observationText) {
+        return res.status(400).json({ error: 'simulationId and observationText are required.' });
+      }
+      const observation = store.saveSimulationObservation(
+        simulationId,
+        { uid: ctx.uid, displayName: ctx.displayName },
+        { observationText, parameters: body.parameters }
+      );
+      store.writeAuditLog({
+        actorUid: ctx.uid,
+        actorRole: ctx.role,
+        action: 'SIMULATION_OBSERVATION_SAVED',
+        targetPath: `simulations/${observation.simulationId}/observations/${observation.obsId}`,
+        branchId: ctx.branchId,
+      });
+      return res.status(201).json({ created: true, observation });
+    } catch (err) {
+      const sc = (err as { statusCode?: number })?.statusCode || 400;
+      return res.status(sc).json({ error: err instanceof Error ? err.message : 'Unable to save lab observation.' });
+    }
+  });
+
+  app.get('/api/simulations/:simulationId', requireAuth, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const simulation = store.getSimulationById(req.params.simulationId);
+    if (!simulation) {
+      return res.status(404).json({ error: 'Simulation not found.' });
+    }
+    const isStaff = ctx.role === 'admin' || ctx.role === 'branch_manager' || ctx.role === 'teacher';
+    if (!isStaff && (!simulation.enabled || !simulation.published)) {
+      return res.status(403).json({ error: 'This simulation is currently disabled or unpublished.' });
+    }
+    const observations = store.listSimulationObservations({ uid: ctx.uid, role: ctx.role }, simulation.simulationId);
+    return res.json({ simulation, observations });
+  });
+
+  app.patch('/api/simulations/:simulationId', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const body = req.body as Partial<{
+      enabled: boolean;
+      published: boolean;
+      archived: boolean;
+      title: string;
+      description: string;
+      formula: string;
+    }>;
+    const simulation = store.updateSimulation(req.params.simulationId, body);
+    if (!simulation) {
+      return res.status(404).json({ error: 'Simulation not found.' });
+    }
+    store.writeAuditLog({
+      actorUid: ctx.uid,
+      actorRole: ctx.role,
+      action: 'SIMULATION_UPDATED',
+      targetPath: `simulations/${simulation.simulationId}`,
+      branchId: ctx.branchId,
+      details: `enabled=${simulation.enabled}, published=${simulation.published}`,
+    });
+    return res.json({ updated: true, simulation });
+  });
+
+  // =========================================================================
+  // PHASE 7: ANNOUNCEMENTS SCHEDULER, IN-APP NOTIFICATIONS & HOMEPAGE CMS
+  // =========================================================================
+
+  app.get('/api/announcements', requireAuth, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const includeScheduled = req.query.includeScheduled === '1';
+    const category = typeof req.query.category === 'string' ? req.query.category : undefined;
+    const branchId = typeof req.query.branchId === 'string' ? req.query.branchId : undefined;
+    const announcements = store.listAnnouncementsV2(
+      { uid: ctx.uid, role: ctx.role, branchId: ctx.branchId },
+      { includeScheduled, category, branchId }
+    );
+    return res.json({ announcements });
+  });
+
+  app.post('/api/announcements', requireStaffOrAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const ctx = req.authCtx!;
+      const body = req.body as {
+        title?: string;
+        category?: string;
+        body?: string;
+        posterUrl?: string;
+        branchId?: string;
+        classLevel?: string;
+        batchId?: string;
+        audience?: 'all' | 'student' | 'teacher' | 'public';
+        pinned?: boolean;
+        publishStatus?: 'published' | 'draft';
+        publishAt?: string | null;
+        eventDate?: string | null;
+        expiresAt?: string | null;
+        ctaLabel?: string;
+        ctaUrl?: string;
+        notifyEmail?: boolean;
+      };
+      const effectiveBranch =
+        ctx.role === 'branch_manager' && ctx.branchScope !== 'all'
+          ? ctx.branchId
+          : body.branchId || 'all';
+      const result = store.createAnnouncementV2(
+        { uid: ctx.uid, displayName: ctx.displayName },
+        {
+          title: String(body.title || ''),
+          category: body.category,
+          body: String(body.body || ''),
+          posterUrl: body.posterUrl,
+          branchId: effectiveBranch,
+          classLevel: body.classLevel,
+          batchId: body.batchId,
+          audience: body.audience,
+          pinned: Boolean(body.pinned),
+          publishStatus: body.publishStatus,
+          publishAt: body.publishAt,
+          eventDate: body.eventDate,
+          expiresAt: body.expiresAt,
+          ctaLabel: body.ctaLabel,
+          ctaUrl: body.ctaUrl,
+        }
+      );
+
+      let emailDeliveryStatus: 'skipped' | 'sent' | 'failed' | 'not_configured' = 'skipped';
+      if (body.notifyEmail && result.recipientEmails.length > 0) {
+        const emailRes = await sendResendEmail({
+          to: result.recipientEmails.slice(0, 50),
+          subject: `[ERI] ${result.announcement.title}`,
+          text: `${result.announcement.body}\n\nCategory: ${result.announcement.category}\nBranch: ${result.announcement.branchId}`,
+        });
+        emailDeliveryStatus = emailRes.status;
+      }
+
+      store.writeAuditLog({
+        actorUid: ctx.uid,
+        actorRole: ctx.role,
+        action: 'ANNOUNCEMENT_V2_CREATED',
+        targetPath: `announcements_v2/${result.announcement.announcementId}`,
+        branchId: effectiveBranch,
+        details: `${result.announcement.title} (notified=${result.notifiedCount})`,
+      });
+      return res.status(201).json({
+        created: true,
+        announcement: result.announcement,
+        notifiedCount: result.notifiedCount,
+        whatsappShareText: result.whatsappShareText,
+        emailDeliveryStatus,
+      });
+    } catch (err) {
+      const sc = (err as { statusCode?: number })?.statusCode || 400;
+      return res.status(sc).json({ error: err instanceof Error ? err.message : 'Unable to create announcement.' });
+    }
+  });
+
+  app.patch('/api/announcements/:announcementId', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const body = req.body as Partial<{
+      title: string;
+      category: string;
+      body: string;
+      branchId: string;
+      audience: 'all' | 'student' | 'teacher' | 'public';
+      pinned: boolean;
+      publishStatus: 'published' | 'draft';
+      publishAt: string | null;
+      eventDate: string | null;
+      expiresAt: string | null;
+    }>;
+    const announcement = store.updateAnnouncementV2(req.params.announcementId, body);
+    if (!announcement) {
+      return res.status(404).json({ error: 'Announcement not found.' });
+    }
+    store.writeAuditLog({
+      actorUid: ctx.uid,
+      actorRole: ctx.role,
+      action: 'ANNOUNCEMENT_V2_UPDATED',
+      targetPath: `announcements_v2/${announcement.announcementId}`,
+      branchId: ctx.branchId,
+      details: announcement.title,
+    });
+    return res.json({ updated: true, announcement });
+  });
+
+  app.delete('/api/announcements/:announcementId', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const deleted = store.deleteAnnouncementV2(req.params.announcementId);
+    if (!deleted) {
+      return res.status(404).json({ error: 'Announcement not found.' });
+    }
+    store.writeAuditLog({
+      actorUid: ctx.uid,
+      actorRole: ctx.role,
+      action: 'ANNOUNCEMENT_V2_ARCHIVED',
+      targetPath: `announcements_v2/${req.params.announcementId}`,
+      branchId: ctx.branchId,
+    });
+    return res.json({ deleted: true });
+  });
+
+  app.get('/api/in-app-notifications', requireAuth, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const unreadOnly = req.query.unreadOnly === '1';
+    return res.json(store.listInAppNotifications(ctx.uid, unreadOnly));
+  });
+
+  app.post('/api/in-app-notifications/read', requireAuth, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const body = req.body as { notifIds?: string[] | 'all' };
+    return res.json(store.markInAppNotificationsRead(ctx.uid, body?.notifIds));
+  });
+
+  app.get('/api/cms/items', async (req: AuthedRequest, res) => {
+    const sectionType = typeof req.query.sectionType === 'string' ? req.query.sectionType : undefined;
+    let includeDrafts = false;
+    if (req.query.includeDrafts === '1') {
+      const resolved = await resolveRequestAuth(req);
+      if (resolved.ok && resolved.ctx && (resolved.ctx.role === 'admin' || resolved.ctx.role === 'branch_manager')) {
+        includeDrafts = true;
+      }
+    }
+    return res.json({ items: store.listSiteCmsItems(sectionType, includeDrafts) });
+  });
+
+  app.post('/api/cms/items', requireAdminOrManager, (req: AuthedRequest, res) => {
+    try {
+      const ctx = req.authCtx!;
+      const body = req.body as {
+        sectionType?: 'testimonial' | 'event' | 'gallery' | 'faq' | 'important_link';
+        title?: string;
+        subtitle?: string;
+        body?: string;
+        meta?: Record<string, string | number | boolean>;
+        imageUrl?: string;
+        linkUrl?: string;
+        published?: boolean;
+        sortOrder?: number;
+      };
+      if (!body.sectionType) {
+        return res.status(400).json({ error: 'sectionType is required.' });
+      }
+      const item = store.createSiteCmsItem({
+        sectionType: body.sectionType,
+        title: String(body.title || ''),
+        subtitle: body.subtitle,
+        body: body.body,
+        meta: body.meta,
+        imageUrl: body.imageUrl,
+        linkUrl: body.linkUrl,
+        published: body.published,
+        sortOrder: body.sortOrder,
+      });
+      store.writeAuditLog({
+        actorUid: ctx.uid,
+        actorRole: ctx.role,
+        action: 'CMS_ITEM_CREATED',
+        targetPath: `site_cms_items/${item.itemId}`,
+        branchId: ctx.branchId,
+        details: `${item.sectionType}: ${item.title}`,
+      });
+      return res.status(201).json({ created: true, item });
+    } catch (err) {
+      const sc = (err as { statusCode?: number })?.statusCode || 400;
+      return res.status(sc).json({ error: err instanceof Error ? err.message : 'Unable to create CMS item.' });
+    }
+  });
+
+  app.patch('/api/cms/items/:itemId', requireAdminOrManager, (req: AuthedRequest, res) => {
+    try {
+      const ctx = req.authCtx!;
+      const body = req.body as Partial<{
+        title: string;
+        subtitle: string;
+        body: string;
+        imageUrl: string;
+        linkUrl: string;
+        published: boolean;
+        sortOrder: number;
+        meta: Record<string, string | number | boolean>;
+      }>;
+      const item = store.updateSiteCmsItem(req.params.itemId, body);
+      if (!item) {
+        return res.status(404).json({ error: 'CMS item not found.' });
+      }
+      store.writeAuditLog({
+        actorUid: ctx.uid,
+        actorRole: ctx.role,
+        action: 'CMS_ITEM_UPDATED',
+        targetPath: `site_cms_items/${item.itemId}`,
+        branchId: ctx.branchId,
+        details: item.title,
+      });
+      return res.json({ updated: true, item });
+    } catch (err) {
+      const sc = (err as { statusCode?: number })?.statusCode || 400;
+      return res.status(sc).json({ error: err instanceof Error ? err.message : 'Unable to update CMS item.' });
+    }
+  });
+
+  app.delete('/api/cms/items/:itemId', requireAdminOrManager, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const deleted = store.deleteSiteCmsItem(req.params.itemId);
+    if (!deleted) {
+      return res.status(404).json({ error: 'CMS item not found.' });
+    }
+    store.writeAuditLog({
+      actorUid: ctx.uid,
+      actorRole: ctx.role,
+      action: 'CMS_ITEM_DELETED',
+      targetPath: `site_cms_items/${req.params.itemId}`,
+      branchId: ctx.branchId,
+    });
+    return res.json({ deleted: true });
+  });
+
+  app.get('/api/site/visibility', (_req, res) => {
+    return res.json({ sections: store.listSiteSectionVisibility() });
+  });
+
+  app.put('/api/site/visibility', requireAdminOrManager, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    const body = req.body as {
+      sections?: Array<{ sectionKey: string; visible: boolean; sortOrder?: number; label?: string }>;
+    };
+    if (!Array.isArray(body?.sections) || body.sections.length === 0) {
+      return res.status(400).json({ error: 'sections array is required.' });
+    }
+    const sections = store.updateSiteSectionVisibility(body.sections);
+    store.writeAuditLog({
+      actorUid: ctx.uid,
+      actorRole: ctx.role,
+      action: 'SITE_VISIBILITY_UPDATED',
+      targetPath: 'site_section_visibility',
+      branchId: ctx.branchId,
+      details: `${sections.length} section states saved`,
+    });
+    return res.json({ updated: true, sections });
+  });
+
+  // =========================================================================
+  // PHASE 8: DATE-FILTERED ANALYTICS & CSV EXPORTS (ROLE-SCOPED)
+  // =========================================================================
+
+  app.get('/api/analytics/overview', requireStaffOrAdmin, (req: AuthedRequest, res) => {
+    const ctx = req.authCtx!;
+    try {
+      const from = typeof req.query.from === 'string' ? req.query.from.trim() : undefined;
+      const to = typeof req.query.to === 'string' ? req.query.to.trim() : undefined;
+      const branchId = typeof req.query.branchId === 'string' ? req.query.branchId.trim() : undefined;
+      const overview = store.getAnalyticsOverview(
+        { role: ctx.role, branchId: ctx.branchId, branchScope: ctx.branchScope },
+        { from, to, branchId }
+      );
+      return res.json(overview);
+    } catch (err) {
+      const sc = (err as { statusCode?: number })?.statusCode || 400;
+      return res.status(sc).json({ error: err instanceof Error ? err.message : 'Unable to load analytics overview.' });
     }
   });
 

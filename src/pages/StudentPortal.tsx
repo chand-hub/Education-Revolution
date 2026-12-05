@@ -1,17 +1,25 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useApp } from '../context/AppContext';
 import { IMAGES } from '../data/instituteCatalog';
 import { SafeImage } from '../components/SafeImage';
 import { ChangePasswordCard } from '../components/ChangePasswordCard';
-import { FeatureKey, TimezoneCode } from '../types';
+import {
+  fetchAnnouncementsV2Api,
+  fetchAssignmentsApi,
+  fetchInAppNotificationsApi,
+  fetchStudentDashboardApi,
+  markInAppNotificationsReadApi,
+  submitAssignmentApi,
+} from '../services/apiService';
+import {
+  AnnouncementV2Record,
+  AssignmentV2Record,
+  FeatureKey,
+  InAppNotificationRecord,
+  StudentDashboardPayload,
+  TimezoneCode,
+} from '../types';
 import { resolveFeatureAccess } from '../services/accessService';
-
-const TZ_SCHEDULE: Record<TimezoneCode, { slot1: string; slot2: string; slot3: string }> = {
-  GST: { slot1: '05:30 PM GST', slot2: '07:00 PM GST', slot3: '08:30 PM GST' },
-  GMT: { slot1: '01:30 PM GMT', slot2: '03:00 PM GMT', slot3: '04:30 PM GMT' },
-  SGT: { slot1: '09:30 PM SGT', slot2: '11:00 PM SGT', slot3: '12:30 AM SGT' },
-  EST: { slot1: '08:30 AM EST', slot2: '10:00 AM EST', slot3: '11:30 AM EST' },
-};
 
 export const StudentPortal: React.FC = () => {
   const {
@@ -23,7 +31,6 @@ export const StudentPortal: React.FC = () => {
     timezone,
     setTimezone,
     featureAccess,
-    studentOverrides,
     accessGrants,
     assignments,
     announcements,
@@ -32,57 +39,157 @@ export const StudentPortal: React.FC = () => {
 
   const [showNotifications, setShowNotifications] = useState(false);
   const [showAssignmentsModal, setShowAssignmentsModal] = useState(false);
+  const [dashboard, setDashboard] = useState<StudentDashboardPayload | null>(null);
+  const [loadingDashboard, setLoadingDashboard] = useState(false);
+  const [dbAssignments, setDbAssignments] = useState<AssignmentV2Record[]>([]);
+  const [activeAssignmentId, setActiveAssignmentId] = useState<string | null>(null);
+  const [submissionText, setSubmissionText] = useState('');
+  const [submissionUrl, setSubmissionUrl] = useState('');
+  const [submittingAsg, setSubmittingAsg] = useState(false);
+  const [inAppNotifications, setInAppNotifications] = useState<InAppNotificationRecord[]>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [scheduledAnnouncements, setScheduledAnnouncements] = useState<AnnouncementV2Record[]>([]);
 
-  const isIGCSE = studentCurriculum === 'igcse';
-  const studentName = currentUser?.displayName || (isIGCSE ? 'International Scholar' : 'Standard Scholar');
+  useEffect(() => {
+    let active = true;
+    if (!currentUser) {
+      setDashboard(null);
+      setDbAssignments([]);
+      setInAppNotifications([]);
+      setUnreadCount(0);
+      setScheduledAnnouncements([]);
+      return;
+    }
+    setLoadingDashboard(true);
+    Promise.all([
+      fetchStudentDashboardApi(),
+      fetchAssignmentsApi().catch(() => ({ assignments: [] })),
+      fetchInAppNotificationsApi().catch(() => ({ notifications: [], unreadCount: 0 })),
+      fetchAnnouncementsV2Api().catch(() => ({ announcements: [] })),
+    ])
+      .then(([data, asgRes, notifRes, annRes]) => {
+        if (!active) return;
+        setDashboard(data);
+        setDbAssignments(asgRes.assignments || []);
+        setInAppNotifications(notifRes.notifications || []);
+        setUnreadCount(notifRes.unreadCount || 0);
+        setScheduledAnnouncements(annRes.announcements || []);
+      })
+      .catch(() => {
+        // Fallback gracefully to AppContext profile/announcements while preserving real zeros
+      })
+      .finally(() => {
+        if (active) setLoadingDashboard(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [currentUser?.uid, currentUser?.studentId]);
+
+  const profile = dashboard?.profile;
+  const effectiveCurriculum = profile?.curriculum || currentUser?.curriculum || studentCurriculum;
+  const isIGCSE = studentCurriculum === 'igcse' || effectiveCurriculum === 'igcse' || effectiveCurriculum === 'a_level';
+  const studentName = profile?.displayName || currentUser?.displayName || 'Student Scholar';
+  const branchId = profile?.branchId || currentUser?.branchId;
   const branchLabel =
-    currentUser?.branchId === 'allalpatti'
+    branchId === 'allalpatti'
       ? 'Allalpatti Branch'
-      : currentUser?.branchId === 'online-global'
+      : branchId === 'online-global'
       ? 'Global Online'
       : 'Sobhan Branch';
   const classLabel =
-    currentUser?.curriculum === 'igcse'
+    profile?.classId ||
+    currentUser?.classId ||
+    (effectiveCurriculum === 'igcse'
       ? 'IGCSE Grade 10'
-      : currentUser?.curriculum === 'a_level'
+      : effectiveCurriculum === 'a_level'
       ? 'Cambridge A-Level'
-      : currentUser?.curriculum === 'icse'
+      : effectiveCurriculum === 'icse'
       ? 'ICSE Class 10'
-      : 'Class 12';
+      : 'Class 12');
+  const batchLabel = profile?.batchName || profile?.batchId || currentUser?.batchId || 'Unassigned';
   const studentMeta = isIGCSE
     ? `${classLabel} • ${branchLabel} (${timezone})`
-    : `${classLabel} • ${currentUser?.batchId || 'Bio-A'} • ${branchLabel}`;
+    : `${classLabel} • Batch: ${batchLabel} • ${branchLabel}`;
 
   const getAccess = (key: FeatureKey) => {
+    const serverRule = dashboard?.effectiveFeatures?.find((f) => f.featureKey === key);
+    if (serverRule && !serverRule.visibleToStudent) {
+      return {
+        text: 'Restricted',
+        cls: 'bg-light-error-container text-light-on-error-container',
+        allowed: false,
+        reason: serverRule.reason,
+      };
+    }
+    const mergedGlobal = serverRule
+      ? { ...featureAccess, [key]: serverRule.effectiveMode }
+      : featureAccess;
     const resolved = resolveFeatureAccess({
       featureKey: key,
-      globalConfig: featureAccess,
-      studentOverrides: studentOverrides.riya,
+      globalConfig: mergedGlobal,
       grants: accessGrants,
       user: currentUser,
     });
-    return { text: resolved.badgeText, cls: resolved.badgeClass, allowed: resolved.allowed };
+    return {
+      text: resolved.badgeText,
+      cls: resolved.badgeClass,
+      allowed: resolved.allowed,
+      reason: serverRule?.reason || '',
+    };
   };
+
+  const att = dashboard?.attendanceSummary;
+  const attendanceLabel =
+    att && att.attendancePct !== null ? `${att.attendancePct}%` : loadingDashboard ? '...' : '0%';
+  const attendanceSub =
+    att && att.totalMarked > 0
+      ? `${att.presentCount + att.lateCount} / ${att.totalMarked} Present`
+      : 'No Sessions Marked';
+
+  const fee = dashboard?.feeSummary;
+  const feeDisplay = fee
+    ? fee.feeDue > 0
+      ? `₹${fee.feeDue.toLocaleString('en-IN')} Due`
+      : fee.feeAmount > 0
+      ? `₹${fee.feePaid.toLocaleString('en-IN')} Paid`
+      : 'No Dues'
+    : loadingDashboard
+    ? '...'
+    : '₹0';
+  const feeSub = fee
+    ? fee.latestReceiptNo
+      ? `Receipt ${fee.latestReceiptNo}`
+      : fee.feeStatus
+    : 'Pending Sync';
+
+  const nextLive = dashboard?.upcomingLiveClasses?.[0] || null;
+  const timetableSlots = dashboard?.timetable || [];
+  const studentAssignments = dashboard?.assignments || [];
+  const fallbackAssignments = assignments;
+  const effectiveAnnouncements =
+    dashboard?.announcements && dashboard.announcements.length > 0 ? dashboard.announcements : announcements;
+  const latestAttempt = dashboard?.recentAttempts?.[0] || null;
 
   return (
     <div className="min-h-screen bg-light-surface-container-low flex justify-center">
       <div className="w-full max-w-md min-h-screen bg-light-surface border-x border-light-outline-variant/50 pb-24 flex flex-col">
         {/* Mobile Header */}
         <header className="sticky top-0 z-30 bg-light-primary text-light-on-primary px-4 py-3.5 flex items-center justify-between shadow-xs">
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 min-w-0">
             <SafeImage
               src={IMAGES.studentAvatar}
               alt={studentName}
               className="w-10 h-10 rounded-full object-cover border border-light-primary-container shrink-0"
-              fallbackText={isIGCSE ? 'ZA' : 'AK'}
+              fallbackText={studentName.slice(0, 2).toUpperCase()}
             />
-            <div>
-              <p className="font-title text-sm font-bold leading-tight">{studentName}</p>
-              <p className="text-[11px] text-light-primary-container/90">{studentMeta}</p>
+            <div className="min-w-0">
+              <p className="font-title text-sm font-bold leading-tight truncate">{studentName}</p>
+              <p className="text-[11px] text-light-primary-container/90 truncate">{studentMeta}</p>
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={() => setShowNotifications((v) => !v)}
@@ -90,7 +197,11 @@ export const StudentPortal: React.FC = () => {
               aria-label="Toggle announcements"
             >
               <span className="material-symbols-outlined text-lg">notifications</span>
-              <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-error-container" />
+              {(unreadCount > 0 || effectiveAnnouncements.length > 0) && (
+                <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-light-error text-white font-mono text-[9px] font-bold flex items-center justify-center">
+                  {unreadCount > 0 ? unreadCount : effectiveAnnouncements.length}
+                </span>
+              )}
             </button>
             <button
               type="button"
@@ -104,14 +215,49 @@ export const StudentPortal: React.FC = () => {
         </header>
 
         {showNotifications && (
-          <div className="mx-4 mt-3 p-3 rounded-xl bg-light-primary-container/50 border border-light-secondary/30 text-xs space-y-2">
+          <div className="mx-4 mt-3 p-3.5 rounded-xl bg-light-primary-container/50 border border-light-secondary/30 text-xs space-y-2.5">
             <div className="flex items-center justify-between font-semibold text-light-primary">
-              <span>Latest Notice ({announcements.length})</span>
-              <button type="button" onClick={() => setShowNotifications(false)} className="underline cursor-pointer">
-                Close
-              </button>
+              <span>Notifications ({unreadCount} unread)</span>
+              <div className="flex items-center gap-2">
+                {unreadCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await markInAppNotificationsReadApi('all');
+                      setUnreadCount(res.unreadCount);
+                      setInAppNotifications((prev) => prev.map((n) => ({ ...n, isRead: true })));
+                    }}
+                    className="text-[11px] font-bold text-light-secondary underline cursor-pointer"
+                  >
+                    Mark all read
+                  </button>
+                )}
+                <button type="button" onClick={() => setShowNotifications(false)} className="underline cursor-pointer">
+                  Close
+                </button>
+              </div>
             </div>
-            <p className="text-light-on-surface">{announcements[0]?.title}</p>
+            {inAppNotifications.length > 0 ? (
+              <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                {inAppNotifications.slice(0, 6).map((n) => (
+                  <div
+                    key={n.notifId}
+                    className={`p-2 rounded-lg border text-[11px] ${
+                      n.isRead
+                        ? 'bg-white/70 border-light-outline-variant/40 text-light-on-surface-variant'
+                        : 'bg-white border-light-secondary/50 text-light-primary font-semibold'
+                    }`}
+                  >
+                    <p>{n.title}</p>
+                    <p className="font-normal text-[10px] mt-0.5">{n.body}</p>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-light-on-surface">
+                {effectiveAnnouncements[0]?.title || 'No active notices right now.'}
+              </p>
+            )}
           </div>
         )}
 
@@ -120,20 +266,23 @@ export const StudentPortal: React.FC = () => {
           <div className="rounded-xl bg-light-surface-container-lowest border border-light-outline-variant/60 p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="space-y-0.5 min-w-0">
               <p className="font-mono font-bold text-light-primary truncate">
-                {currentUser?.studentId || 'ERI-2026-SCHOLAR'} • {currentUser?.academicSession || '2026-27'}
+                {profile?.studentId || currentUser?.studentId || 'ERI-SCHOLAR'}
+                {profile?.rollNo ? ` • Roll ${profile.rollNo}` : ''} •{' '}
+                {profile?.academicSession || currentUser?.academicSession || '2026-27'}
               </p>
               <p className="text-[11px] text-light-on-surface-variant truncate">
-                {currentUser?.phoneNumber || currentUser?.email || 'Verified Student Account'}
+                {profile?.phoneNumber || currentUser?.phoneNumber || profile?.email || currentUser?.email || 'Verified Student Account'}
+                {profile?.board ? ` • ${profile.board}` : ''}
               </p>
             </div>
             <span
               className={`px-2.5 py-1 rounded-full font-label text-[10px] font-bold shrink-0 ${
-                currentUser?.admissionStatus === 'Admitted'
+                (profile?.admissionStatus || currentUser?.admissionStatus) === 'Admitted'
                   ? 'bg-success-container text-on-success-container'
                   : 'bg-light-primary-container text-light-on-primary-container'
               }`}
             >
-              {currentUser?.admissionStatus || 'Active'}
+              {profile?.admissionStatus || currentUser?.admissionStatus || 'Active'}
             </span>
           </div>
 
@@ -159,7 +308,7 @@ export const StudentPortal: React.FC = () => {
                   !isIGCSE ? 'bg-light-primary text-light-on-primary' : 'text-light-on-surface-variant'
                 }`}
               >
-                Standard (CBSE India)
+                Standard (CBSE / BSEB)
               </button>
               <button
                 type="button"
@@ -194,24 +343,34 @@ export const StudentPortal: React.FC = () => {
             )}
           </div>
 
-          {/* KPI Strip */}
+          {/* Real KPI Strip */}
           <div className="grid grid-cols-2 gap-3">
             <div className="rounded-xl bg-light-surface-container-lowest border border-light-outline-variant/60 p-3.5">
               <p className="font-label text-xs text-light-on-surface-variant">Attendance</p>
-              <p className="font-display text-2xl text-light-primary tabular-nums mt-1">
-                {isIGCSE ? '97.8%' : '96.0%'}
-              </p>
-              <span className="inline-block mt-1 px-2 py-0.5 rounded-full bg-success-container text-on-success-container font-label text-[10px] font-semibold">
-                Above 90% Target
+              <p className="font-display text-2xl text-light-primary tabular-nums mt-1">{attendanceLabel}</p>
+              <span
+                className={`inline-block mt-1 px-2 py-0.5 rounded-full font-label text-[10px] font-semibold ${
+                  att && att.attendancePct !== null && att.attendancePct < 75
+                    ? 'bg-warning-container text-on-warning-container'
+                    : 'bg-success-container text-on-success-container'
+                }`}
+              >
+                {attendanceSub}
               </span>
             </div>
             <div className="rounded-xl bg-light-surface-container-lowest border border-light-outline-variant/60 p-3.5">
               <p className="font-label text-xs text-light-on-surface-variant">Fee Status</p>
-              <p className="font-display text-2xl text-light-primary tabular-nums mt-1">
-                {isIGCSE ? 'Paid' : '₹2,500'}
-              </p>
-              <span className="inline-block mt-1 px-2 py-0.5 rounded-full bg-success-container text-on-success-container font-label text-[10px] font-semibold">
-                {isIGCSE ? 'Nov Term Cleared' : 'Nov Receipt #8842'}
+              <p className="font-display text-xl text-light-primary tabular-nums mt-1 truncate">{feeDisplay}</p>
+              <span
+                className={`inline-block mt-1 px-2 py-0.5 rounded-full font-label text-[10px] font-semibold ${
+                  fee?.feeStatus === 'Paid'
+                    ? 'bg-success-container text-on-success-container'
+                    : fee?.feeStatus === 'Partial'
+                    ? 'bg-warning-container text-on-warning-container'
+                    : 'bg-light-surface-container text-light-on-surface-variant'
+                }`}
+              >
+                {feeSub}
               </span>
             </div>
           </div>
@@ -220,20 +379,22 @@ export const StudentPortal: React.FC = () => {
           <div className="rounded-xl bg-light-primary text-light-on-primary p-4 space-y-3">
             <div className="flex items-center justify-between">
               <span className="px-2.5 py-0.5 rounded-full bg-light-error text-light-on-error font-label text-[10px] font-bold uppercase tracking-wider">
-                Live Now
+                {nextLive ? nextLive.status : 'Live Classroom'}
               </span>
               <span className="font-mono text-xs text-light-primary-container">
-                {isIGCSE ? TZ_SCHEDULE[timezone].slot1 : '04:00 PM IST'}
+                {nextLive ? nextLive.scheduledAt.slice(0, 16).replace('T', ' ') : isIGCSE ? timezone : 'IST'}
               </span>
             </div>
             <div>
               <h2 className="font-title text-base font-bold">
-                {isIGCSE
-                  ? 'IGCSE Coordinated Science: Cellular Respiration Lab'
-                  : 'Class 12 Biology: Human Circulatory System & ECG'}
+                {nextLive ? nextLive.title : `${classLabel} Interactive Classroom`}
               </h2>
               <p className="text-xs text-light-primary-container/90 mt-0.5">
-                {isIGCSE ? 'Mentor: Chand Sir • Global Batch' : 'Dr. Rajeshwar Mishra • Interactive Whiteboard'}
+                {nextLive
+                  ? `${nextLive.teacherName} • ${nextLive.subject} • ${nextLive.durationMinutes}m`
+                  : dashboard?.batch?.teacherName
+                  ? `Batch Mentor: ${dashboard.batch.teacherName} • Whiteboard & Live Studio`
+                  : 'Check upcoming scheduled live sessions or enter the classroom studio'}
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -242,7 +403,11 @@ export const StudentPortal: React.FC = () => {
                 onClick={() => {
                   const acc = getAccess('live');
                   if (!acc.allowed) {
-                    showToast(`Live Classroom is ${acc.text}. Contact Sobhan/Allalpatti office to activate.`);
+                    showToast(
+                      acc.reason
+                        ? `Live Classroom: ${acc.reason}`
+                        : `Live Classroom is ${acc.text}. Contact Sobhan/Allalpatti office to activate.`
+                    );
                     return;
                   }
                   navigate('classroom');
@@ -257,47 +422,49 @@ export const StudentPortal: React.FC = () => {
             </div>
           </div>
 
-          {/* Today's Timetable */}
+          {/* Batch Schedule & Timetable */}
           <section className="rounded-xl bg-light-surface-container-lowest border border-light-outline-variant/60 p-4 space-y-3">
             <div className="flex items-center justify-between">
-              <h3 className="font-title text-sm font-bold text-light-primary">Today’s Timetable</h3>
+              <h3 className="font-title text-sm font-bold text-light-primary">Batch Schedule &amp; Timetable</h3>
               <span className="font-mono text-[11px] text-light-on-surface-variant">
                 {isIGCSE ? timezone : 'IST (Darbhanga)'}
               </span>
             </div>
-            <div className="space-y-2 text-xs">
-              <div className="flex items-center justify-between p-2.5 rounded-lg bg-light-surface-container-low">
-                <div>
-                  <p className="font-semibold text-light-primary">
-                    {isIGCSE ? 'Physics: Electromagnetism' : 'Biology: Molecular Inheritance'}
-                  </p>
-                  <p className="text-light-on-surface-variant">Smart Board + 3D Lab</p>
-                </div>
-                <span className="font-mono font-semibold text-light-secondary">
-                  {isIGCSE ? TZ_SCHEDULE[timezone].slot1 : '04:00 PM'}
-                </span>
+            {timetableSlots.length > 0 ? (
+              <div className="space-y-2 text-xs">
+                {timetableSlots.map((slot) => (
+                  <div
+                    key={slot.slotId}
+                    className="flex items-center justify-between p-2.5 rounded-lg bg-light-surface-container-low"
+                  >
+                    <div>
+                      <p className="font-semibold text-light-primary">
+                        {slot.subject} ({slot.dayOfWeek})
+                      </p>
+                      <p className="text-light-on-surface-variant">
+                        {slot.teacherName} {slot.roomOrLink ? `• ${slot.roomOrLink}` : ''}
+                      </p>
+                    </div>
+                    <span className="font-mono font-semibold text-light-secondary">
+                      {slot.startTimeIst}–{slot.endTimeIst}
+                    </span>
+                  </div>
+                ))}
               </div>
-              <div className="flex items-center justify-between p-2.5 rounded-lg bg-light-surface-container-low">
-                <div>
-                  <p className="font-semibold text-light-primary">
-                    {isIGCSE ? 'Chemistry: Bonding & VSEPR' : 'Chemistry: Coordination Compounds'}
-                  </p>
-                  <p className="text-light-on-surface-variant">Prof. Vivek Narayan</p>
-                </div>
-                <span className="font-mono font-semibold text-light-primary">
-                  {isIGCSE ? TZ_SCHEDULE[timezone].slot2 : '05:30 PM'}
-                </span>
+            ) : (
+              <div className="p-3 rounded-lg bg-light-surface-container-low text-xs text-light-on-surface-variant space-y-1">
+                {dashboard?.batch?.scheduleSummary ? (
+                  <>
+                    <p className="font-semibold text-light-primary">
+                      {dashboard.batch.name} ({dashboard.batch.board})
+                    </p>
+                    <p>{dashboard.batch.scheduleSummary}</p>
+                  </>
+                ) : (
+                  <p>No timetable slots published for your batch yet.</p>
+                )}
               </div>
-              <div className="flex items-center justify-between p-2.5 rounded-lg bg-light-surface-container-low">
-                <div>
-                  <p className="font-semibold text-light-primary">Weekly CBT Practice Quiz</p>
-                  <p className="text-light-on-surface-variant">Timed Proctored Assessment</p>
-                </div>
-                <span className="font-mono font-semibold text-light-primary">
-                  {isIGCSE ? TZ_SCHEDULE[timezone].slot3 : '07:00 PM'}
-                </span>
-              </div>
-            </div>
+            )}
           </section>
 
           {/* Quick Actions Grid */}
@@ -324,7 +491,11 @@ export const StudentPortal: React.FC = () => {
                     type="button"
                     onClick={() => {
                       if (!badge.allowed && item.label !== 'Assignments') {
-                        showToast(`${item.label} is currently ${badge.text}.`);
+                        showToast(
+                          badge.reason
+                            ? `${item.label}: ${badge.reason}`
+                            : `${item.label} is currently ${badge.text}.`
+                        );
                         return;
                       }
                       item.action();
@@ -344,27 +515,30 @@ export const StudentPortal: React.FC = () => {
             </div>
           </section>
 
-          {/* Adaptive Learning AI Plan */}
+          {/* CBT Performance & Adaptive Practice Plan */}
           <section className="rounded-xl bg-light-tertiary-container/40 border border-light-tertiary/30 p-4 space-y-3">
             <div className="flex items-center justify-between">
               <span className="font-title text-sm font-bold text-light-primary flex items-center gap-1.5">
                 <span className="material-symbols-outlined text-lg text-light-tertiary">auto_awesome</span>
-                Adaptive Study Plan
+                Academic Progress &amp; Labs
               </span>
               <span className="px-2 py-0.5 rounded-full bg-light-tertiary text-light-on-tertiary font-label text-[10px] font-semibold">
-                Priority Focus
+                {latestAttempt && latestAttempt.maxScore > 0
+                  ? `${Math.round((latestAttempt.totalScore / latestAttempt.maxScore) * 100)}% Latest CBT`
+                  : 'Ready to Start'}
               </span>
             </div>
             <p className="text-xs text-light-on-surface-variant">
-              Based on your last CBT test (85%) and video retention, focus 20 mins on{' '}
-              <strong>Cardiac Cycle Valves</strong> &amp; <strong>VSEPR Lone-Pair Angles</strong>.
+              {latestAttempt
+                ? `Latest Exam: ${latestAttempt.examTitle} (${latestAttempt.subject}) — ${latestAttempt.totalScore}/${latestAttempt.maxScore}. Explore interactive 3D & Canvas science simulations next.`
+                : `Resources unlocked: ${dashboard?.resourceCounts.materialsCount ?? 0} Study Packs, ${dashboard?.resourceCounts.videosCount ?? 0} Lectures, and ${dashboard?.resourceCounts.simulationsCount ?? 0} Virtual Lab Simulations.`}
             </p>
             <button
               type="button"
-              onClick={() => navigate('sim-player')}
+              onClick={() => navigate('science-lab')}
               className="w-full py-2 rounded-lg bg-light-tertiary text-light-on-tertiary font-label text-xs font-semibold hover:opacity-90 transition-opacity cursor-pointer"
             >
-              Launch Recommended 3D Lab
+              Launch Virtual Science Lab
             </button>
           </section>
 
@@ -375,29 +549,51 @@ export const StudentPortal: React.FC = () => {
           <section className="space-y-2.5">
             <h3 className="font-title text-sm font-bold text-light-primary">Institute Announcements</h3>
             <div className="space-y-2.5">
-              {announcements.map((a) => (
+              {scheduledAnnouncements.map((a) => (
                 <div
-                  key={a.id}
+                  key={a.announcementId}
                   className="rounded-xl bg-light-surface-container-lowest border border-light-outline-variant/60 p-3.5 space-y-1"
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-label text-[10px] font-semibold text-light-secondary">{a.target}</span>
-                    <span className="font-mono text-[10px] text-light-outline">{a.date}</span>
+                    <span className="font-label text-[10px] font-semibold text-light-secondary">
+                      {a.pinned ? '📌 Pinned • ' : ''}
+                      {a.category}
+                    </span>
+                    <span className="font-mono text-[10px] text-light-outline">
+                      {a.eventDate ? `Event ${a.eventDate}` : a.createdAt.slice(0, 10)}
+                    </span>
                   </div>
                   <p className="font-title text-sm font-bold text-light-primary">{a.title}</p>
                   <p className="text-xs text-light-on-surface-variant">{a.body}</p>
                 </div>
               ))}
+              {scheduledAnnouncements.length === 0 && effectiveAnnouncements.length === 0 ? (
+                <p className="text-xs text-light-on-surface-variant">No announcements published yet.</p>
+              ) : (
+                effectiveAnnouncements.map((a) => (
+                  <div
+                    key={a.id}
+                    className="rounded-xl bg-light-surface-container-lowest border border-light-outline-variant/60 p-3.5 space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-label text-[10px] font-semibold text-light-secondary">{a.target}</span>
+                      <span className="font-mono text-[10px] text-light-outline">{a.date}</span>
+                    </div>
+                    <p className="font-title text-sm font-bold text-light-primary">{a.title}</p>
+                    <p className="text-xs text-light-on-surface-variant">{a.body}</p>
+                  </div>
+                ))
+              )}
             </div>
           </section>
         </main>
 
-        {/* Assignments Modal */}
+        {/* Interactive Assignments & Submission Modal */}
         {showAssignmentsModal && (
           <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-            <div className="w-full max-w-sm rounded-2xl bg-light-surface-container-lowest p-5 space-y-4 shadow-xl">
+            <div className="w-full max-w-md rounded-2xl bg-light-surface-container-lowest p-5 space-y-4 shadow-xl max-h-[85vh] overflow-y-auto">
               <div className="flex items-center justify-between">
-                <h3 className="font-display text-lg text-light-primary">Pending Assignments</h3>
+                <h3 className="font-display text-lg text-light-primary">Batch Assignments</h3>
                 <button
                   type="button"
                   onClick={() => setShowAssignmentsModal(false)}
@@ -406,9 +602,132 @@ export const StudentPortal: React.FC = () => {
                   <span className="material-symbols-outlined">close</span>
                 </button>
               </div>
-              <div className="space-y-2.5 text-xs">
-                {assignments.length > 0 ? (
-                  assignments.map((asg, idx) => (
+              <div className="space-y-3 text-xs">
+                {dbAssignments.length > 0 ? (
+                  dbAssignments.map((asg, idx) => {
+                    const isEditing = activeAssignmentId === asg.assignmentId;
+                    const mySub = asg.mySubmission;
+                    return (
+                      <div key={asg.assignmentId} className="p-3 rounded-xl bg-light-surface-container-low border border-light-outline-variant/40 space-y-2">
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <p className="font-bold text-light-primary">
+                              {idx + 1}. {asg.title}
+                            </p>
+                            <p className="text-[11px] text-light-on-surface-variant">
+                              {asg.subject} • Due {asg.dueDate} • Max {asg.maxMarks} marks
+                            </p>
+                          </div>
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
+                              mySub?.status === 'graded'
+                                ? 'bg-success-container text-on-success-container'
+                                : mySub
+                                ? 'bg-light-primary-container text-light-on-primary-container'
+                                : 'bg-warning-container text-on-warning-container'
+                            }`}
+                          >
+                            {mySub?.status === 'graded'
+                              ? `Graded: ${mySub.marksAwarded}/${asg.maxMarks}`
+                              : mySub
+                              ? 'Submitted'
+                              : 'Pending'}
+                          </span>
+                        </div>
+                        {asg.description && <p className="text-[11px] text-light-on-surface">{asg.description}</p>}
+                        {mySub?.teacherFeedback && (
+                          <p className="p-2 rounded bg-success-container/50 text-on-success-container text-[11px]">
+                            Faculty Feedback: {mySub.teacherFeedback}
+                          </p>
+                        )}
+                        {!isEditing ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveAssignmentId(asg.assignmentId);
+                              setSubmissionText(mySub?.submissionText || '');
+                              setSubmissionUrl(mySub?.attachmentUrl || '');
+                            }}
+                            className="w-full py-1.5 rounded-lg border border-light-primary text-light-primary font-semibold hover:bg-light-primary hover:text-white transition-colors cursor-pointer"
+                          >
+                            {mySub ? 'Update Submission' : 'Submit Answer'}
+                          </button>
+                        ) : (
+                          <div className="space-y-2 pt-1">
+                            <textarea
+                              rows={3}
+                              value={submissionText}
+                              onChange={(e) => setSubmissionText(e.target.value)}
+                              placeholder="Write your solution steps or summary..."
+                              className="w-full p-2 rounded-lg border border-light-outline-variant bg-light-surface text-xs"
+                            />
+                            <input
+                              type="url"
+                              value={submissionUrl}
+                              onChange={(e) => setSubmissionUrl(e.target.value)}
+                              placeholder="Optional Google Drive / PDF link..."
+                              className="w-full h-8 px-2.5 rounded-lg border border-light-outline-variant bg-light-surface text-xs"
+                            />
+                            <div className="flex gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setActiveAssignmentId(null)}
+                                className="flex-1 py-1.5 rounded-lg border border-light-outline-variant font-semibold cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                disabled={submittingAsg}
+                                onClick={async () => {
+                                  if (!submissionText.trim() && !submissionUrl.trim()) {
+                                    showToast('Enter answer text or attachment link.');
+                                    return;
+                                  }
+                                  setSubmittingAsg(true);
+                                  try {
+                                    const res = await submitAssignmentApi(asg.assignmentId, {
+                                      submissionText: submissionText.trim(),
+                                      attachmentUrl: submissionUrl.trim(),
+                                    });
+                                    setDbAssignments((prev) =>
+                                      prev.map((item) =>
+                                        item.assignmentId === asg.assignmentId
+                                          ? { ...item, mySubmission: res.submission }
+                                          : item
+                                      )
+                                    );
+                                    setActiveAssignmentId(null);
+                                    showToast('Assignment submitted for faculty review.');
+                                  } catch (err) {
+                                    showToast(err instanceof Error ? err.message : 'Submission failed.');
+                                  } finally {
+                                    setSubmittingAsg(false);
+                                  }
+                                }}
+                                className="flex-1 py-1.5 rounded-lg bg-light-primary text-light-on-primary font-semibold disabled:opacity-60 cursor-pointer"
+                              >
+                                {submittingAsg ? 'Submitting...' : 'Submit Now'}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                ) : studentAssignments.length > 0 ? (
+                  studentAssignments.map((asg, idx) => (
+                    <div key={asg.assignmentId} className="p-3 rounded-lg bg-light-surface-container-low space-y-1">
+                      <p className="font-bold text-light-primary">
+                        {idx + 1}. {asg.title}
+                      </p>
+                      <p className="text-light-on-surface-variant">
+                        {asg.subject} • Due {asg.dueDate || 'TBD'} • Status: {asg.submissionStatus}
+                      </p>
+                    </div>
+                  ))
+                ) : fallbackAssignments.length > 0 ? (
+                  fallbackAssignments.map((asg, idx) => (
                     <div key={asg.id} className="p-3 rounded-lg bg-light-surface-container-low space-y-1">
                       <p className="font-bold text-light-primary">
                         {idx + 1}. {asg.title}
@@ -419,27 +738,17 @@ export const StudentPortal: React.FC = () => {
                     </div>
                   ))
                 ) : (
-                  <>
-                    <div className="p-3 rounded-lg bg-light-surface-container-low space-y-1">
-                      <p className="font-bold text-light-primary">1. Lac Operon &amp; DNA Replication Worksheet</p>
-                      <p className="text-light-on-surface-variant">Due Tomorrow • Submit PDF in Study Library</p>
-                    </div>
-                    <div className="p-3 rounded-lg bg-light-surface-container-low space-y-1">
-                      <p className="font-bold text-light-primary">2. VSEPR Molecular Geometry Lab Report</p>
-                      <p className="text-light-on-surface-variant">Due Friday • Interactive 3D Lab</p>
-                    </div>
-                  </>
+                  <p className="text-light-on-surface-variant p-3 rounded-lg bg-light-surface-container-low">
+                    No assignments published for your batch yet.
+                  </p>
                 )}
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  setShowAssignmentsModal(false);
-                  showToast('Assignment submission reminder saved.');
-                }}
+                onClick={() => setShowAssignmentsModal(false)}
                 className="w-full py-2 rounded-lg bg-light-primary text-light-on-primary font-label text-xs font-semibold cursor-pointer"
               >
-                Mark Reviewed
+                Close
               </button>
             </div>
           </div>

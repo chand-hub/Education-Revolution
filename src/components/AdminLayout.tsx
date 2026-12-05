@@ -169,12 +169,24 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ title, subtitle, child
             <select
               value={activeBranch}
               onChange={(e) => setActiveBranch(e.target.value)}
-              className="h-10 max-w-[170px] sm:max-w-none px-2.5 sm:px-3 rounded-lg border border-light-outline-variant bg-light-surface text-xs font-semibold text-light-primary"
+              disabled={currentUser?.role === 'branch_manager'}
+              title={
+                currentUser?.role === 'branch_manager'
+                  ? `Branch Manager access scoped to ${currentUser.branchId}`
+                  : 'Select active campus branch'
+              }
+              className="h-10 max-w-[170px] sm:max-w-none px-2.5 sm:px-3 rounded-lg border border-light-outline-variant bg-light-surface text-xs font-semibold text-light-primary disabled:opacity-75"
             >
-              <option>All Branches (Sobhan + Allalpatti)</option>
-              <option>Sobhan Branch (Deeh Tola)</option>
-              <option>Allalpatti Branch</option>
-              <option>Global Online Wing</option>
+              {currentUser?.role !== 'branch_manager' && <option>All Branches (Sobhan + Allalpatti)</option>}
+              {(currentUser?.role !== 'branch_manager' || currentUser.branchId === 'sobhan') && (
+                <option>Sobhan Branch (Deeh Tola)</option>
+              )}
+              {(currentUser?.role !== 'branch_manager' || currentUser.branchId === 'allalpatti') && (
+                <option>Allalpatti Branch</option>
+              )}
+              {(currentUser?.role !== 'branch_manager' || currentUser.branchId === 'online-global') && (
+                <option>Global Online Wing</option>
+              )}
             </select>
 
             <div className="hidden sm:flex items-center gap-2 pl-2 border-l border-light-outline-variant/60">
@@ -186,7 +198,9 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ title, subtitle, child
                   {currentUser?.displayName || 'ERI Administrator'}
                 </p>
                 <p className="text-[10px] text-light-on-surface-variant">
-                  {currentUser?.phoneNumber || currentUser?.email || 'Super Admin'}
+                  {currentUser?.role === 'branch_manager'
+                    ? `Branch Manager (${currentUser.branchId})`
+                    : currentUser?.phoneNumber || currentUser?.email || 'Super Admin'}
                 </p>
               </div>
             </div>

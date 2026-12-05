@@ -10,9 +10,17 @@ import {
   AssignmentItem,
   AuditLogItem,
   AuthCapabilities,
+  BatchRecordItem,
+  EnquiryRecordItem,
   ExamSessionRecord,
+  FeatureFlagItem,
   FeatureKey,
+  FeatureVisibilityRules,
+  FeeLedgerEntry,
+  FeeLedgerSummary,
+  FeePlanRecord,
   IntegrationStatus,
+  ModuleFeatureKey,
   PublicEnquiryRecord,
   PublicSiteData,
   QuestionBankItem,
@@ -29,7 +37,6 @@ import {
   INITIAL_ANNOUNCEMENTS,
   INITIAL_CAMPAIGNS,
   INITIAL_SIMULATIONS,
-  INITIAL_STUDENTS,
   INITIAL_STUDY_MATERIALS,
 } from '../data/instituteCatalog';
 import { testFirestoreConnection } from '../services/firebase';
@@ -46,24 +53,31 @@ import {
   savePricingPlanToFirestore,
   saveQuestionToBank,
   saveSimulationToFirestore,
-  saveStudentToFirestore,
   saveStudentVideoProgressToFirestore,
   saveStudyMaterialToFirestore,
   seedInstituteDatabase,
   subscribeCollectionSafe,
   subscribePublicEnquiries,
-  updateStudentFeeInFirestore,
 } from '../services/dbService';
 import {
+  createAdminStudentApi,
+  createFeeLedgerEntryApi,
   fetchAdminAdmissions,
   fetchAdminAuditLogs,
+  fetchAdminEnquiriesApi,
   fetchAdminNotifications,
   fetchAdminStudents,
   fetchAuthCapabilities,
+  fetchBatchesApi,
+  fetchFeatureFlagsApi,
+  fetchFeeLedgerApi,
+  fetchFeePlansApi,
   fetchIntegrationStatus,
   fetchPublicSiteData,
   fetchServerSession,
   logoutServerSession,
+  updateAdminFeatureFlagsApi,
+  updateFeeLedgerEntryApi,
 } from '../services/apiService';
 import { canAccessRoute } from '../services/authService';
 
@@ -96,8 +110,13 @@ interface AppContextValue {
   adminNotifications: AdminNotificationItem[];
   adminNotificationCounts: AdminNotificationCounts;
   admissionApplications: AdmissionApplicationItem[];
+  enquiries: EnquiryRecordItem[];
+  batches: BatchRecordItem[];
+  feePlans: FeePlanRecord[];
+  feeLedger: FeeLedgerEntry[];
+  feeSummary: FeeLedgerSummary;
   serverAuditLogs: AuditLogItem[];
-  refreshAdminInbox: () => Promise<void>;
+  refreshAdminInbox: (options?: { includeArchivedStudents?: boolean; includeArchivedBatches?: boolean }) => Promise<void>;
   signOut: () => Promise<void>;
   seedDatabase: () => Promise<void>;
   activeBranch: string;
@@ -108,14 +127,23 @@ interface AppContextValue {
   setTimezone: (tz: TimezoneCode) => void;
   featureAccess: Record<FeatureKey, AccessMode>;
   setFeatureAccessMode: (key: FeatureKey, mode: AccessMode) => void;
+  featureFlags: FeatureFlagItem[];
+  refreshFeatureFlags: () => Promise<void>;
+  saveFeatureFlagRule: (input: {
+    featureKey: ModuleFeatureKey;
+    label?: string;
+    mode: AccessMode;
+    enabled: boolean;
+    visibilityRules?: FeatureVisibilityRules;
+  }) => Promise<FeatureFlagItem[]>;
   studentOverrides: Record<string, Record<FeatureKey, AccessMode>>;
   setStudentFeatureOverride: (studentKey: string, feature: FeatureKey, mode: AccessMode) => void;
   accessGrants: AccessGrantItem[];
   pricingTiers: Record<string, ClassPricingTier>;
   updatePricingTier: (tierKey: string, tier: ClassPricingTier) => void;
   students: StudentRecord[];
-  addStudent: (student: StudentRecord) => void;
-  updateStudentFeeStatus: (id: string, status: 'Paid' | 'Partial' | 'Unpaid') => void;
+  createStudent: typeof createAdminStudentApi;
+  updateStudentFeeStatus: (id: string, status: 'Paid' | 'Partial' | 'Unpaid') => Promise<void>;
   announcements: AnnouncementItem[];
   addAnnouncement: (ann: Omit<AnnouncementItem, 'id' | 'date'>) => void;
   assignments: AssignmentItem[];
@@ -128,8 +156,8 @@ interface AppContextValue {
   toggleSimulationPublished: (id: string) => void;
   activeSimId: string;
   launchSimulation: (simId: string) => void;
-  activeLabSubject: 'All' | 'Physics' | 'Chemistry' | 'Biology';
-  setActiveLabSubject: (s: 'All' | 'Physics' | 'Chemistry' | 'Biology') => void;
+  activeLabSubject: 'All' | 'Physics' | 'Chemistry' | 'Biology' | 'Mathematics';
+  setActiveLabSubject: (s: 'All' | 'Physics' | 'Chemistry' | 'Biology' | 'Mathematics') => void;
   studyMaterials: StudyMaterialItem[];
   addStudyMaterial: (m: Omit<StudyMaterialItem, 'id' | 'date'>) => void;
   activeVideoId: string;
@@ -202,6 +230,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     videos: 'paid',
     recordings: 'paid',
   });
+  const [featureFlags, setFeatureFlags] = useState<FeatureFlagItem[]>([]);
 
   const [studentOverrides, setStudentOverrides] = useState<Record<string, Record<FeatureKey, AccessMode>>>({
     riya: { notes: 'free', tests: 'paid', live: 'paid', labs: 'free', videos: 'paid', recordings: 'paid' },
@@ -217,13 +246,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     igcse: { label: 'International IGCSE / A-Level', testPrice: 1499, notesPrice: 999, videoPrice: 2499, coursePrice: 6500 },
   });
 
-  const [students, setStudents] = useState<StudentRecord[]>(INITIAL_STUDENTS);
+  const [students, setStudents] = useState<StudentRecord[]>([]);
+  const [enquiries, setEnquiries] = useState<EnquiryRecordItem[]>([]);
+  const [batches, setBatches] = useState<BatchRecordItem[]>([]);
+  const [feePlans, setFeePlans] = useState<FeePlanRecord[]>([]);
+  const [feeLedger, setFeeLedger] = useState<FeeLedgerEntry[]>([]);
+  const [feeSummary, setFeeSummary] = useState<FeeLedgerSummary>({
+    totalBase: 0,
+    totalDiscount: 0,
+    totalNet: 0,
+    totalCollected: 0,
+    totalDue: 0,
+  });
   const [announcements, setAnnouncements] = useState<AnnouncementItem[]>(INITIAL_ANNOUNCEMENTS);
   const [assignments, setAssignments] = useState<AssignmentItem[]>([]);
   const [campaigns, setCampaigns] = useState<ScheduledCampaign[]>(INITIAL_CAMPAIGNS);
   const [simulations, setSimulations] = useState<SimulationCatalogItem[]>(INITIAL_SIMULATIONS);
-  const [activeSimId, setActiveSimId] = useState<string>('sim-5');
-  const [activeLabSubject, setActiveLabSubject] = useState<'All' | 'Physics' | 'Chemistry' | 'Biology'>('All');
+  const [activeSimId, setActiveSimId] = useState<string>('sim-che-01');
+  const [activeLabSubject, setActiveLabSubject] = useState<'All' | 'Physics' | 'Chemistry' | 'Biology' | 'Mathematics'>('All');
   const [studyMaterials, setStudyMaterials] = useState<StudyMaterialItem[]>(INITIAL_STUDY_MATERIALS);
   const [activeVideoId, setActiveVideoId] = useState<string>('vid-1');
   const [videoProgress, setVideoProgress] = useState<Record<string, StudentVideoProgress>>({});
@@ -238,21 +278,48 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
-  const refreshAdminInbox = async () => {
+  const refreshAdminInbox = async (options?: {
+    includeArchivedStudents?: boolean;
+    includeArchivedBatches?: boolean;
+  }) => {
     try {
-      const [notifRes, admRes, stuRes, logRes] = await Promise.all([
+      const [notifRes, admRes, stuRes, logRes, enqRes, batchRes, planRes, ledgerRes] = await Promise.allSettled([
         fetchAdminNotifications(),
         fetchAdminAdmissions(),
-        fetchAdminStudents(),
+        fetchAdminStudents(Boolean(options?.includeArchivedStudents)),
         fetchAdminAuditLogs(),
+        fetchAdminEnquiriesApi(),
+        fetchBatchesApi({ includeArchived: Boolean(options?.includeArchivedBatches) }),
+        fetchFeePlansApi(),
+        fetchFeeLedgerApi(),
       ]);
-      setAdminNotifications(notifRes.notifications);
-      setAdminNotificationCounts(notifRes.counts);
-      setAdmissionApplications(admRes.applications);
-      setServerAuditLogs(logRes.logs);
 
-      if (stuRes.students.length > 0) {
-        const mappedServerStudents: StudentRecord[] = stuRes.students.map((row) => {
+      if (notifRes.status === 'fulfilled') {
+        setAdminNotifications(notifRes.value.notifications);
+        setAdminNotificationCounts(notifRes.value.counts);
+      }
+      if (admRes.status === 'fulfilled') {
+        setAdmissionApplications(admRes.value.applications);
+      }
+      if (logRes.status === 'fulfilled') {
+        setServerAuditLogs(logRes.value.logs);
+      }
+      if (enqRes.status === 'fulfilled') {
+        setEnquiries(enqRes.value.enquiries);
+      }
+      if (batchRes.status === 'fulfilled') {
+        setBatches(batchRes.value.batches);
+      }
+      if (planRes.status === 'fulfilled') {
+        setFeePlans(planRes.value.plans);
+      }
+      if (ledgerRes.status === 'fulfilled') {
+        setFeeLedger(ledgerRes.value.entries);
+        setFeeSummary(ledgerRes.value.summary);
+      }
+
+      if (stuRes.status === 'fulfilled') {
+        const mappedServerStudents: StudentRecord[] = stuRes.value.students.map((row) => {
           const bId = String(row.branch_id || 'sobhan');
           const branchLabel: StudentRecord['branch'] =
             bId === 'allalpatti'
@@ -261,6 +328,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               ? 'Global Online'
               : 'Sobhan Branch';
           const status = String(row.admission_status || 'Pending Approval') as StudentRecord['admissionStatus'];
+          let parsedSubjects: string[] = [];
+          try {
+            parsedSubjects = JSON.parse(String(row.subjects_json || '[]')) as string[];
+          } catch {
+            parsedSubjects = [];
+          }
+          const feeStatusRaw = String(row.fee_status || 'Unpaid');
+          const feeStatus: StudentRecord['feeStatus'] =
+            feeStatusRaw === 'Paid' ? 'Paid' : feeStatusRaw === 'Partial' ? 'Partial' : 'Unpaid';
+          const feeAmount = Number(row.fee_amount ?? 0);
+          const feePaid = Number(row.fee_paid ?? 0);
+          const feeDue = Number(row.fee_due ?? Math.max(0, feeAmount - feePaid));
           return {
             id: String(row.student_id || ''),
             uid: row.uid ? String(row.uid) : undefined,
@@ -278,9 +357,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 ? 'suspended'
                 : 'pending_review',
             admissionStatus: status,
-            accountStatus: (row.account_status === 'suspended' ? 'suspended' : 'active'),
+            accountStatus: row.account_status === 'suspended' ? 'suspended' : 'active',
             academicSession: String(row.academic_session || '2026-27'),
             subject: row.subject ? String(row.subject) : undefined,
+            board: row.board ? String(row.board) : undefined,
+            district: row.district ? String(row.district) : undefined,
+            state: row.state ? String(row.state) : undefined,
+            city: row.city ? String(row.city) : undefined,
+            country: row.country ? String(row.country) : undefined,
+            subjects: parsedSubjects,
+            feePlanId: row.fee_plan_id ? String(row.fee_plan_id) : null,
+            discountAmount: Number(row.discount_amount ?? 0),
+            discountReason: row.discount_reason ? String(row.discount_reason) : null,
+            archived: Boolean(row.archived),
             email: row.email ? String(row.email) : undefined,
             registrationMethod: row.registration_method ? String(row.registration_method) : undefined,
             phoneVerified: Boolean(row.phone_verified),
@@ -288,21 +377,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             guardian: String(row.guardian_name || 'Parent / Guardian'),
             phone: String(row.phone_e164 || ''),
             attendance: '100%',
-            feeStatus: 'Unpaid',
-            feeAmount: bId === 'online-global' ? 6500 : 2500,
-            feePaid: 0,
-            feeDue: bId === 'online-global' ? 6500 : 2500,
+            feeStatus,
+            feeAmount,
+            feePaid,
+            feeDue,
           };
         });
-
-        setStudents((prev) => {
-          const existingMap = new Map(prev.map((s) => [s.id, s]));
-          for (const srvStu of mappedServerStudents) {
-            const cur = existingMap.get(srvStu.id);
-            existingMap.set(srvStu.id, cur ? { ...cur, ...srvStu } : srvStu);
-          }
-          return Array.from(existingMap.values());
-        });
+        setStudents(mappedServerStudents);
       }
     } catch {
       // Silently ignore when non-admin or offline
@@ -318,6 +399,40 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
+  const applyFeatureFlags = (flags: FeatureFlagItem[]) => {
+    setFeatureFlags(flags);
+    setFeatureAccess((prev) => {
+      const next = { ...prev };
+      for (const f of flags) {
+        if (f.featureKey in next) {
+          next[f.featureKey as FeatureKey] = f.enabled ? f.mode : 'locked';
+        }
+      }
+      return next;
+    });
+  };
+
+  const refreshFeatureFlags = async () => {
+    try {
+      const res = await fetchFeatureFlagsApi();
+      applyFeatureFlags(res.flags);
+    } catch {
+      // keep existing flags offline
+    }
+  };
+
+  const saveFeatureFlagRule = async (input: {
+    featureKey: ModuleFeatureKey;
+    label?: string;
+    mode: AccessMode;
+    enabled: boolean;
+    visibilityRules?: FeatureVisibilityRules;
+  }): Promise<FeatureFlagItem[]> => {
+    const res = await updateAdminFeatureFlagsApi(input);
+    applyFeatureFlags(res.flags);
+    return res.flags;
+  };
+
   useEffect(() => {
     let active = true;
     testFirestoreConnection().then((status) => {
@@ -331,6 +446,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     fetchPublicSiteData()
       .then((data) => {
         if (active) setPublicSiteData(data);
+      })
+      .catch(() => {});
+    fetchFeatureFlagsApi()
+      .then((res) => {
+        if (active) applyFeatureFlags(res.flags);
       })
       .catch(() => {});
 
@@ -349,7 +469,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             if (srv.user.timezone && srv.user.timezone !== 'IST') {
               setTimezone(srv.user.timezone);
             }
-            if (srv.user.role === 'admin' || srv.user.role === 'teacher') {
+            if (srv.user.role === 'admin' || srv.user.role === 'branch_manager' || srv.user.role === 'teacher') {
               fetchIntegrationStatus()
                 .then((s) => {
                   if (active) setIntegrationStatus(s);
@@ -410,13 +530,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, []);
 
-  // Poll / load admin notifications, admission applications & server students when admin is signed in
+  // Poll / load admin notifications, admission applications & server students when admin or branch_manager is signed in
   useEffect(() => {
-    if (currentUser?.role !== 'admin') {
+    if (currentUser?.role !== 'admin' && currentUser?.role !== 'branch_manager') {
       setAdminNotifications([]);
       setAdmissionApplications([]);
       setServerAuditLogs([]);
+      setStudents([]);
+      setEnquiries([]);
+      setBatches([]);
+      setFeePlans([]);
+      setFeeLedger([]);
+      setFeeSummary({ totalBase: 0, totalDiscount: 0, totalNet: 0, totalCollected: 0, totalDue: 0 });
       return;
+    }
+    if (currentUser.role === 'branch_manager') {
+      setActiveBranch(
+        currentUser.branchId === 'allalpatti'
+          ? 'Allalpatti Branch'
+          : currentUser.branchId === 'online-global'
+          ? 'Global Online Wing'
+          : 'Sobhan Branch (Deeh Tola)'
+      );
     }
     void refreshAdminInbox();
     void fetchIntegrationStatus().then(setIntegrationStatus).catch(() => {});
@@ -424,7 +559,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       void refreshAdminInbox();
     }, 20000);
     return () => window.clearInterval(timer);
-  }, [currentUser?.uid, currentUser?.role]);
+  }, [currentUser?.uid, currentUser?.role, currentUser?.branchId]);
 
   // Phase 2 Real-time Firestore Subscriptions for verified Firebase users
   useEffect(() => {
@@ -635,36 +770,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     if (currentUser.role === 'admin') {
       unsubs.push(
-        subscribeCollectionSafe('students', (docs) => {
-          if (!docs.length) return;
-          setStudents(
-            docs.map((d) => ({
-              id: d.id,
-              uid: String(d.uid || ''),
-              rollNo: String(d.rollNo || d.id),
-              name: String(d.name || ''),
-              classLevel: String(d.classLevel || ''),
-              batch: String(d.batch || ''),
-              branch: (d.branch as StudentRecord['branch']) || 'Sobhan Branch',
-              branchId: d.branchId as StudentRecord['branchId'],
-              curriculum: d.curriculum as StudentRecord['curriculum'],
-              enrollmentStatus: d.enrollmentStatus as StudentRecord['enrollmentStatus'],
-              guardian: String(d.guardian || ''),
-              phone: String(d.phone || ''),
-              attendance: String(d.attendance || '100%'),
-              feeStatus: (d.feeStatus as StudentRecord['feeStatus']) || 'Paid',
-              feeAmount: Number(d.feeAmount || 0),
-              feePaid: Number(d.feePaid || 0),
-              feeDue: Number(d.feeDue || 0),
-              paymentMethod: d.paymentMethod ? String(d.paymentMethod) : undefined,
-              lastPaidDate: d.lastPaidDate ? String(d.lastPaidDate) : undefined,
-              receiptNo: d.receiptNo ? String(d.receiptNo) : undefined,
-            }))
-          );
-        })
-      );
-
-      unsubs.push(
         subscribeCollectionSafe('campaigns', (docs) => {
           if (!docs.length) return;
           setCampaigns(
@@ -723,6 +828,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setAdminNotifications([]);
     setAdmissionApplications([]);
     setServerAuditLogs([]);
+    setStudents([]);
+    setEnquiries([]);
+    setBatches([]);
+    setFeePlans([]);
+    setFeeLedger([]);
+    setFeeSummary({ totalBase: 0, totalDiscount: 0, totalNet: 0, totalCollected: 0, totalDue: 0 });
     navigate('login');
     showToast('Signed out securely.');
   };
@@ -740,6 +851,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setFeatureAccess((prev) => ({ ...prev, [key]: mode }));
     if (currentUser?.role === 'admin') {
       void saveFeatureConfigToFirestore(key, mode, currentUser.uid);
+      void saveFeatureFlagRule({ featureKey: key, mode, enabled: mode !== 'locked' }).catch(() => {});
     }
   };
 
@@ -760,30 +872,41 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  const addStudent = (student: StudentRecord) => {
-    setStudents((prev) => [student, ...prev]);
-    if (currentUser?.role === 'admin') {
-      void saveStudentToFirestore(student, currentUser.uid);
-    }
+  const createStudent: typeof createAdminStudentApi = async (payload) => {
+    const res = await createAdminStudentApi(payload);
+    await refreshAdminInbox();
+    return res;
   };
 
-  const updateStudentFeeStatus = (id: string, status: 'Paid' | 'Partial' | 'Unpaid') => {
+  const updateStudentFeeStatus = async (id: string, status: 'Paid' | 'Partial' | 'Unpaid') => {
     const target = students.find((s) => s.id === id);
-    setStudents((prev) =>
-      prev.map((s) => {
-        if (s.id !== id) return s;
-        const paid = status === 'Paid' ? s.feeAmount : status === 'Partial' ? Math.round(s.feeAmount / 2) : 0;
-        return {
-          ...s,
-          feeStatus: status,
-          feePaid: paid,
-          feeDue: s.feeAmount - paid,
-        };
-      })
-    );
-    if (target && currentUser?.role === 'admin') {
-      void updateStudentFeeInFirestore(target, status, currentUser.uid);
+    if (!target) return;
+    const existingEntry = feeLedger.find((e) => e.studentId === id && e.dueAmount > 0) || feeLedger.find((e) => e.studentId === id);
+    if (existingEntry) {
+      const targetPaid =
+        status === 'Paid'
+          ? existingEntry.netAmount
+          : status === 'Partial'
+          ? Math.round(existingEntry.netAmount / 2)
+          : 0;
+      await updateFeeLedgerEntryApi(existingEntry.ledgerId, {
+        paidAmount: targetPaid,
+        paymentMethod: 'Cash / Counter',
+      });
+    } else {
+      const baseAmount = target.feeAmount > 0 ? target.feeAmount : target.branchId === 'online-global' ? 6500 : 2500;
+      const paidAmount = status === 'Paid' ? baseAmount : status === 'Partial' ? Math.round(baseAmount / 2) : 0;
+      await createFeeLedgerEntryApi({
+        studentId: id,
+        planId: target.feePlanId || null,
+        billingLabel: `${target.academicSession || '2026-27'} Tuition Fee`,
+        baseAmount,
+        discountAmount: target.discountAmount || 0,
+        paidAmount,
+        paymentMethod: paidAmount > 0 ? 'Cash / Counter' : undefined,
+      });
     }
+    await refreshAdminInbox();
   };
 
   const addAnnouncement = (ann: Omit<AnnouncementItem, 'id' | 'date'>) => {
@@ -848,7 +971,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const launchSimulation = (simId: string) => {
-    setActiveSimId(simId);
+    const legacyMap: Record<string, string> = {
+      'sim-1': 'sim-phy-01',
+      'sim-2': 'sim-phy-02',
+      'sim-3': 'sim-phy-03',
+      'sim-4': 'sim-phy-04',
+      'sim-5': 'sim-che-01',
+      'sim-6': 'sim-che-02',
+      'sim-7': 'sim-che-03',
+      'sim-8': 'sim-bio-02',
+      'sim-9': 'sim-bio-01',
+      'sim-10': 'sim-bio-03',
+    };
+    setActiveSimId(legacyMap[simId] || simId);
     navigate('sim-player');
   };
 
@@ -915,6 +1050,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         adminNotifications,
         adminNotificationCounts,
         admissionApplications,
+        enquiries,
+        batches,
+        feePlans,
+        feeLedger,
+        feeSummary,
         serverAuditLogs,
         refreshAdminInbox,
         signOut,
@@ -927,13 +1067,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setTimezone,
         featureAccess,
         setFeatureAccessMode,
+        featureFlags,
+        refreshFeatureFlags,
+        saveFeatureFlagRule,
         studentOverrides,
         setStudentFeatureOverride,
         accessGrants,
         pricingTiers,
         updatePricingTier,
         students,
-        addStudent,
+        createStudent,
         updateStudentFeeStatus,
         announcements,
         addAnnouncement,

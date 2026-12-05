@@ -532,18 +532,22 @@ export const LoginPage: React.FC = () => {
   const handleAdminMobileLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
-    if (!adminPhone.trim() || !adminPassword) {
-      setAuthError('Enter administrator mobile number and password.');
+    const trimmed = adminPhone.trim();
+    if (!trimmed || !adminPassword) {
+      setAuthError('Enter administrator mobile number or staff email and password.');
       return;
     }
     setBusy(true);
     try {
-      const res = await loginAdminWithMobile({
-        countryCode: '+91',
-        phoneNumber: adminPhone.replace(/\D/g, ''),
-        password: adminPassword,
-      });
-      completeSignIn(res.user, `Signed in as ${res.user.displayName} (Super Admin)`);
+      const res = trimmed.includes('@')
+        ? await loginAdminWithMobile({ identifier: trimmed, password: adminPassword })
+        : await loginAdminWithMobile({
+            countryCode: '+91',
+            phoneNumber: trimmed.replace(/\D/g, ''),
+            password: adminPassword,
+          });
+      const roleLabel = res.user.role === 'branch_manager' ? 'Branch Manager' : 'Super Admin';
+      completeSignIn(res.user, `Signed in as ${res.user.displayName} (${roleLabel})`);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Invalid administrator credentials.');
     } finally {
@@ -1895,19 +1899,17 @@ export const LoginPage: React.FC = () => {
                 <form onSubmit={handleAdminMobileLogin} className="space-y-3 text-xs">
                   <div>
                     <label className="block font-label font-semibold text-light-primary mb-1">
-                      Admin Mobile Number (+91)
+                      Admin Mobile (+91) or Branch Manager Email
                     </label>
                     <div className="flex gap-2">
                       <span className="min-h-[44px] px-3 rounded-lg border border-light-outline-variant bg-light-surface-container flex items-center font-mono font-bold">
-                        +91
+                        +91 / ID
                       </span>
                       <input
-                        type="tel"
-                        inputMode="numeric"
-                        maxLength={10}
+                        type="text"
                         value={adminPhone}
-                        onChange={(e) => setAdminPhone(e.target.value.replace(/\D/g, ''))}
-                        placeholder="7319785754"
+                        onChange={(e) => setAdminPhone(e.target.value)}
+                        placeholder="7319785754 or manager@eri.edu.in"
                         className="flex-1 min-h-[44px] px-3 rounded-lg border border-light-outline-variant bg-light-surface font-mono text-sm"
                       />
                     </div>

@@ -329,17 +329,55 @@ export const PublicHomepage: React.FC = () => {
 
   // Enquiry Form state (matches screenshot + backend persistence)
   const [enquiryName, setEnquiryName] = useState('');
+  const [enquiryGuardian, setEnquiryGuardian] = useState('');
   const [enquiryPhone, setEnquiryPhone] = useState('');
   const [enquiryClass, setEnquiryClass] = useState('Classes 4–10 Foundation Program');
   const [enquiryBoard, setEnquiryBoard] = useState('CBSE');
+  const [enquiryOtherBoard, setEnquiryOtherBoard] = useState('');
   const [enquiryBranch, setEnquiryBranch] = useState('Sobhan Branch');
+  const [enquiryDistrict, setEnquiryDistrict] = useState('Darbhanga');
+  const [enquiryState, setEnquiryState] = useState('Bihar');
+  const [enquiryCity, setEnquiryCity] = useState('');
+  const [enquiryCountry, setEnquiryCountry] = useState('');
+  const [enquirySubjects, setEnquirySubjects] = useState<string[]>(['Biology']);
   const [enquiryMessage, setEnquiryMessage] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [submittedRef, setSubmittedRef] = useState<string | null>(null);
+  const [submittedDuplicate, setSubmittedDuplicate] = useState(false);
+
+  const [openFaqId, setOpenFaqId] = useState<string | null>(null);
 
   const activeHero = HERO_SLIDES[heroSlideIdx] || HERO_SLIDES[0];
-  const visibleNotices = siteData.announcements.length > 0 ? siteData.announcements : FALLBACK_SITE_DATA.announcements;
+
+  const isSectionVisible = (key: string): boolean => {
+    const list = siteData.sectionVisibility;
+    if (!list || list.length === 0) return true;
+    const found = list.find((s) => s.sectionKey === key);
+    return found ? found.visible : true;
+  };
+
+  const visibleNotices = useMemo(() => {
+    const sched = (siteData.scheduledNotices || []).map((n) => ({
+      id: n.announcementId,
+      title: n.title,
+      category: n.category,
+      dateLabel: n.eventDate ? `Event ${n.eventDate}` : n.branchId === 'all' ? 'All Branches' : n.branchId.toUpperCase(),
+      body: n.body,
+      ctaLabel: n.ctaLabel || 'Enquire Now',
+      pinned: n.pinned,
+    }));
+    const combined = [...sched, ...siteData.announcements.map((a) => ({ ...a, pinned: false }))];
+    return combined.length > 0 ? combined : FALLBACK_SITE_DATA.announcements.map((a) => ({ ...a, pinned: false }));
+  }, [siteData.scheduledNotices, siteData.announcements]);
+
   const activeNotice = visibleNotices[noticeIdx % visibleNotices.length];
+
+  const cmsItems = siteData.cmsItems || [];
+  const cmsEvents = cmsItems.filter((i) => i.sectionType === 'event' && i.published);
+  const cmsGallery = cmsItems.filter((i) => i.sectionType === 'gallery' && i.published);
+  const cmsFaqs = cmsItems.filter((i) => i.sectionType === 'faq' && i.published);
+  const cmsLinks = cmsItems.filter((i) => i.sectionType === 'important_link' && i.published);
+  const cmsTestimonials = cmsItems.filter((i) => i.sectionType === 'testimonial' && i.published);
 
   const scrollTo = (id: string) => {
     setMobileMenuOpen(false);
@@ -401,6 +439,10 @@ export const PublicHomepage: React.FC = () => {
     }
   };
 
+  const toggleEnquirySubject = (subj: string) => {
+    setEnquirySubjects((prev) => (prev.includes(subj) ? prev.filter((s) => s !== subj) : [...prev, subj]));
+  };
+
   const handleEnquirySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
@@ -408,17 +450,27 @@ export const PublicHomepage: React.FC = () => {
       showToast('Please enter your name and a valid mobile number.');
       return;
     }
+    if (enquiryBoard === 'Other' && !enquiryOtherBoard.trim()) {
+      showToast('Please specify your school board.');
+      return;
+    }
     setSubmitting(true);
     try {
-      const studyMode = enquiryBranch.toLowerCase().includes('online')
-        ? ('Online / International' as const)
-        : ('Offline Classroom' as const);
+      const isOnline = enquiryBranch.toLowerCase().includes('online');
+      const studyMode = isOnline ? ('Online / International' as const) : ('Offline Classroom' as const);
 
       const apiRes = await submitPublicEnquiryApi({
         studentName: enquiryName.trim(),
+        guardianName: enquiryGuardian.trim() || undefined,
         phone: enquiryPhone.trim(),
         program: enquiryClass,
         board: enquiryBoard,
+        otherBoard: enquiryBoard === 'Other' ? enquiryOtherBoard.trim() : undefined,
+        district: isOnline ? undefined : enquiryDistrict.trim() || undefined,
+        state: isOnline ? undefined : enquiryState.trim() || undefined,
+        city: isOnline ? enquiryCity.trim() || undefined : undefined,
+        country: isOnline ? enquiryCountry.trim() || undefined : undefined,
+        subjects: enquirySubjects,
         message: enquiryMessage.trim(),
         branchName: enquiryBranch,
         studyMode,
@@ -427,15 +479,16 @@ export const PublicHomepage: React.FC = () => {
       void submitPublicEnquiry({
         studentName: enquiryName.trim(),
         phone: enquiryPhone.trim(),
-        program: `${enquiryClass} (${enquiryBoard})`,
+        program: `${enquiryClass} (${enquiryBoard === 'Other' ? enquiryOtherBoard.trim() : enquiryBoard})`,
         branchName: enquiryBranch,
         studyMode,
       }).catch(() => {});
 
       setSubmittedRef(apiRes.enquiryId);
+      setSubmittedDuplicate(Boolean(apiRes.duplicateDetected || apiRes.deduplicated));
       showToast(
-        apiRes.deduplicated
-          ? `Your enquiry is already registered (${apiRes.enquiryId}). Our team will contact you shortly.`
+        apiRes.duplicateDetected || apiRes.deduplicated
+          ? `Enquiry recorded (${apiRes.enquiryId}). We noticed a prior enquiry with this contact — our team will follow up.`
           : `Enquiry submitted! Reference: ${apiRes.enquiryId}`
       );
     } catch (err) {
@@ -915,6 +968,7 @@ export const PublicHomepage: React.FC = () => {
       {/* =====================================================================
           4. POSTER GALLERY CAROUSEL ("Explore What's Happening at ERI")
          ===================================================================== */}
+      {isSectionVisible('posters') && (
       <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-12 pb-10 space-y-6">
         <div className="text-center space-y-1.5">
           <div className="flex items-center justify-center gap-3">
@@ -1009,10 +1063,12 @@ export const PublicHomepage: React.FC = () => {
           ))}
         </div>
       </section>
+      )}
 
       {/* =====================================================================
           5. COURSES SECTION ("Find the Right Learning Path")
          ===================================================================== */}
+      {isSectionVisible('courses') && (
       <section id="courses" className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Left Intro */}
@@ -1095,10 +1151,12 @@ export const PublicHomepage: React.FC = () => {
           </div>
         </div>
       </section>
+      )}
 
       {/* =====================================================================
           6. TWO-COLUMN FEATURE SPLIT (Educators + Classroom Showcase)
          ===================================================================== */}
+      {(isSectionVisible('teachers') || isSectionVisible('videos')) && (
       <section id="educators" className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
         <div id="classroom" className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           {/* Left: Learn from Dedicated Educators (Chand Sir authentic portrait) */}
@@ -1187,6 +1245,7 @@ export const PublicHomepage: React.FC = () => {
           </div>
         </div>
       </section>
+      )}
 
       {/* =====================================================================
           7. DIGITAL LEARNING HUB + AUTH GATE + INTERACTIVE SAMPLE TEST
@@ -1266,6 +1325,7 @@ export const PublicHomepage: React.FC = () => {
         </div>
 
         {/* Interactive Sample Test Module */}
+        {isSectionVisible('sample_test') && (
         <div
           id="sample-test"
           className="rounded-2xl bg-gradient-to-r from-[#0A1F44] to-[#13336D] text-white p-5 sm:p-6 shadow-md"
@@ -1453,6 +1513,7 @@ export const PublicHomepage: React.FC = () => {
             </div>
           )}
         </div>
+        )}
       </section>
 
       {/* =====================================================================
@@ -1485,8 +1546,176 @@ export const PublicHomepage: React.FC = () => {
       </section>
 
       {/* =====================================================================
+          8B. CMS SECTIONS: EVENTS, GALLERY, VERIFIED TESTIMONIALS, FAQS & LINKS
+         ===================================================================== */}
+      {((isSectionVisible('gallery') && cmsGallery.length > 0) ||
+        (isSectionVisible('announcements') && cmsEvents.length > 0) ||
+        (isSectionVisible('testimonials') && cmsTestimonials.length > 0) ||
+        (isSectionVisible('faqs') && cmsFaqs.length > 0) ||
+        (isSectionVisible('important_links') && cmsLinks.length > 0)) && (
+        <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-8">
+          {/* Campus Photo Gallery */}
+          {isSectionVisible('gallery') && cmsGallery.length > 0 && (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between">
+                <h2 className="font-display text-xl sm:text-2xl font-extrabold text-[#0A1F44]">
+                  Darbhanga Campus &amp; Smart Classroom Gallery
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setVideosModalOpen(true)}
+                  className="text-xs font-bold text-[#1D4ED8] hover:underline cursor-pointer"
+                >
+                  Open Class Previews →
+                </button>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {cmsGallery.map((g) => (
+                  <div
+                    key={g.itemId}
+                    className="rounded-2xl overflow-hidden bg-white border border-slate-200/90 shadow-sm flex flex-col sm:flex-row"
+                  >
+                    <div className="sm:w-52 h-44 bg-[#071630] shrink-0">
+                      <SafeImage
+                        src={g.imageUrl || IMAGES.smartBoardHeart}
+                        alt={g.title}
+                        className="w-full h-full object-cover"
+                        fallbackText="ERI Campus"
+                      />
+                    </div>
+                    <div className="p-4 flex flex-col justify-center space-y-1.5">
+                      {g.subtitle && (
+                        <span className="text-[11px] font-mono font-bold text-blue-700">{g.subtitle}</span>
+                      )}
+                      <h3 className="font-title text-base font-extrabold text-[#0A1F44]">{g.title}</h3>
+                      {g.body && <p className="text-xs text-slate-600 leading-relaxed">{g.body}</p>}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Upcoming Events & Academic Calendar */}
+          {isSectionVisible('announcements') && cmsEvents.length > 0 && (
+            <div className="space-y-4">
+              <h2 className="font-display text-xl sm:text-2xl font-extrabold text-[#0A1F44]">
+                Upcoming Academic Events &amp; Seminars
+              </h2>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                {cmsEvents.map((ev) => (
+                  <div key={ev.itemId} className="rounded-xl bg-white border border-slate-200 p-4 space-y-2 shadow-xs">
+                    <div className="flex items-center justify-between text-[11px] font-mono">
+                      <span className="text-amber-700 font-bold">{ev.subtitle || 'Institute Event'}</span>
+                      {ev.meta?.eventDate && <span className="text-slate-500">{String(ev.meta.eventDate)}</span>}
+                    </div>
+                    <h3 className="font-title text-sm font-extrabold text-[#0A1F44]">{ev.title}</h3>
+                    {ev.body && <p className="text-xs text-slate-600 leading-relaxed">{ev.body}</p>}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Admin-Verified Testimonials Only (Zero Fabricated Quotes) */}
+          {isSectionVisible('testimonials') && cmsTestimonials.length > 0 && (
+            <div className="space-y-4">
+              <h2 className="font-display text-xl sm:text-2xl font-extrabold text-[#0A1F44]">
+                Verified Student &amp; Parent Feedback
+              </h2>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                {cmsTestimonials.map((t) => (
+                  <div key={t.itemId} className="rounded-xl bg-white border border-slate-200 p-4 space-y-2 shadow-xs">
+                    <p className="text-xs text-slate-700 italic leading-relaxed">&ldquo;{t.body}&rdquo;</p>
+                    <p className="font-title text-xs font-bold text-[#0A1F44]">{t.title}</p>
+                    {t.subtitle && <p className="text-[11px] text-slate-500">{t.subtitle}</p>}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* FAQs + Important Links Grid */}
+          {((isSectionVisible('faqs') && cmsFaqs.length > 0) ||
+            (isSectionVisible('important_links') && cmsLinks.length > 0)) && (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+              {isSectionVisible('faqs') && cmsFaqs.length > 0 && (
+                <div className="lg:col-span-7 rounded-2xl bg-white border border-slate-200 p-5 space-y-3">
+                  <h2 className="font-display text-lg font-extrabold text-[#0A1F44]">
+                    Frequently Asked Questions
+                  </h2>
+                  <div className="divide-y divide-slate-200">
+                    {cmsFaqs.map((faq) => {
+                      const isOpen = openFaqId === faq.itemId;
+                      return (
+                        <div key={faq.itemId} className="py-2.5">
+                          <button
+                            type="button"
+                            onClick={() => setOpenFaqId(isOpen ? null : faq.itemId)}
+                            className="w-full flex items-center justify-between gap-2 text-left text-xs sm:text-sm font-bold text-[#0A1F44] cursor-pointer"
+                          >
+                            <span>{faq.title}</span>
+                            <span className="material-symbols-outlined text-base shrink-0">
+                              {isOpen ? 'expand_less' : 'expand_more'}
+                            </span>
+                          </button>
+                          {isOpen && faq.body && (
+                            <p className="mt-2 text-xs text-slate-600 leading-relaxed">{faq.body}</p>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {isSectionVisible('important_links') && cmsLinks.length > 0 && (
+                <div className="lg:col-span-5 rounded-2xl bg-white border border-slate-200 p-5 space-y-3">
+                  <h2 className="font-display text-lg font-extrabold text-[#0A1F44]">
+                    Important Portal Links
+                  </h2>
+                  <div className="space-y-2">
+                    {cmsLinks.map((lnk) => (
+                      <button
+                        key={lnk.itemId}
+                        type="button"
+                        onClick={() => {
+                          const target = lnk.linkUrl || '';
+                          if (target.startsWith('#')) {
+                            scrollTo(target.slice(1));
+                          } else if (target.includes('science-lab')) {
+                            handleProtectedResource('science-lab', lnk.title);
+                          } else if (target.includes('exam')) {
+                            handleProtectedResource('exam', lnk.title);
+                          } else if (target.includes('login')) {
+                            openLogin('signin');
+                          } else {
+                            scrollTo('enquiry');
+                          }
+                        }}
+                        className="w-full rounded-xl bg-slate-50 hover:bg-blue-50 border border-slate-200 p-3 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer"
+                      >
+                        <div>
+                          <p className="text-xs font-bold text-[#0A1F44]">{lnk.title}</p>
+                          {lnk.body && <p className="text-[11px] text-slate-600">{lnk.body}</p>}
+                        </div>
+                        <span className="material-symbols-outlined text-base text-[#1D4ED8] shrink-0">
+                          arrow_forward
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* =====================================================================
           9. BOTTOM SECTION: PHOTO-FREE BRANCH ADDRESSES + VERIFIED NOTICES + ENQUIRY
          ===================================================================== */}
+      {isSectionVisible('branches') && (
       <section id="branches" className="bg-gradient-to-br from-[#071A3C] to-[#0D2B63] text-white py-12 mt-4">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
           {/* Column A: Clean Photo-Free Branch Address Cards */}
@@ -1672,11 +1901,19 @@ export const PublicHomepage: React.FC = () => {
                   Reference: <strong className="font-mono">{submittedRef}</strong>. Our coordinator at{' '}
                   <strong>{enquiryBranch}</strong> will contact <strong>{enquiryPhone}</strong>.
                 </p>
+                {submittedDuplicate && (
+                  <div className="rounded-lg bg-amber-50 border border-amber-300 px-3 py-2 text-[11px] text-amber-900">
+                    Note: A prior enquiry or student record with this contact is already on file. Our counsellor has
+                    flagged your follow-up priority.
+                  </div>
+                )}
                 <button
                   type="button"
                   onClick={() => {
                     setSubmittedRef(null);
+                    setSubmittedDuplicate(false);
                     setEnquiryName('');
+                    setEnquiryGuardian('');
                     setEnquiryPhone('');
                     setEnquiryMessage('');
                   }}
@@ -1693,7 +1930,7 @@ export const PublicHomepage: React.FC = () => {
                     required
                     value={enquiryName}
                     onChange={(e) => setEnquiryName(e.target.value)}
-                    placeholder="Your Name *"
+                    placeholder="Student Name *"
                     className="h-10 px-3 rounded-lg bg-white border border-amber-300 text-xs font-medium text-[#0A1F44] placeholder:text-slate-400"
                   />
                   <input
@@ -1705,6 +1942,13 @@ export const PublicHomepage: React.FC = () => {
                     className="h-10 px-3 rounded-lg bg-white border border-amber-300 text-xs font-medium text-[#0A1F44] placeholder:text-slate-400"
                   />
                 </div>
+                <input
+                  type="text"
+                  value={enquiryGuardian}
+                  onChange={(e) => setEnquiryGuardian(e.target.value)}
+                  placeholder="Parent / Guardian Name (Optional)"
+                  className="w-full h-9 px-3 rounded-lg bg-white border border-amber-300 text-xs font-medium text-[#0A1F44] placeholder:text-slate-400"
+                />
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <select
                     value={enquiryClass}
@@ -1728,9 +1972,20 @@ export const PublicHomepage: React.FC = () => {
                     <option value="CBSE">CBSE</option>
                     <option value="ICSE">ICSE</option>
                     <option value="IGCSE / International">IGCSE / International</option>
-                    <option value="Bihar Board / Other">Other Board</option>
+                    <option value="Bihar Board">Bihar Board</option>
+                    <option value="Other">Other Board (Specify)</option>
                   </select>
                 </div>
+                {enquiryBoard === 'Other' && (
+                  <input
+                    type="text"
+                    required
+                    value={enquiryOtherBoard}
+                    onChange={(e) => setEnquiryOtherBoard(e.target.value)}
+                    placeholder="Specify Board (e.g., IB, Cambridge A-Level, State Board)"
+                    className="w-full h-9 px-3 rounded-lg bg-white border border-amber-400 text-xs font-medium text-[#0A1F44] placeholder:text-slate-400"
+                  />
+                )}
                 <select
                   value={enquiryBranch}
                   onChange={(e) => setEnquiryBranch(e.target.value)}
@@ -1744,6 +1999,63 @@ export const PublicHomepage: React.FC = () => {
                   ))}
                   <option value="Online / International Classroom">Online / International Classroom</option>
                 </select>
+                {enquiryBranch.toLowerCase().includes('online') ? (
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={enquiryCity}
+                      onChange={(e) => setEnquiryCity(e.target.value)}
+                      placeholder="City (e.g., Dubai)"
+                      className="h-9 px-3 rounded-lg bg-white border border-amber-300 text-xs font-medium text-[#0A1F44] placeholder:text-slate-400"
+                    />
+                    <input
+                      type="text"
+                      value={enquiryCountry}
+                      onChange={(e) => setEnquiryCountry(e.target.value)}
+                      placeholder="Country (e.g., UAE)"
+                      className="h-9 px-3 rounded-lg bg-white border border-amber-300 text-xs font-medium text-[#0A1F44] placeholder:text-slate-400"
+                    />
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={enquiryDistrict}
+                      onChange={(e) => setEnquiryDistrict(e.target.value)}
+                      placeholder="District (Darbhanga)"
+                      className="h-9 px-3 rounded-lg bg-white border border-amber-300 text-xs font-medium text-[#0A1F44] placeholder:text-slate-400"
+                    />
+                    <input
+                      type="text"
+                      value={enquiryState}
+                      onChange={(e) => setEnquiryState(e.target.value)}
+                      placeholder="State (Bihar)"
+                      className="h-9 px-3 rounded-lg bg-white border border-amber-300 text-xs font-medium text-[#0A1F44] placeholder:text-slate-400"
+                    />
+                  </div>
+                )}
+                <div>
+                  <p className="text-[11px] font-bold text-[#0A1F44]/85 mb-1">Subjects of Interest:</p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {['Biology', 'Physics', 'Chemistry', 'Mathematics', 'Science', 'English'].map((subj) => {
+                      const active = enquirySubjects.includes(subj);
+                      return (
+                        <button
+                          key={subj}
+                          type="button"
+                          onClick={() => toggleEnquirySubject(subj)}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-bold cursor-pointer border transition-colors ${
+                            active
+                              ? 'bg-[#0A1F44] text-white border-[#0A1F44]'
+                              : 'bg-white/90 text-[#0A1F44] border-amber-300 hover:bg-white'
+                          }`}
+                        >
+                          {subj}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
                 <textarea
                   rows={2}
                   value={enquiryMessage}
@@ -1793,6 +2105,7 @@ export const PublicHomepage: React.FC = () => {
           </div>
         </div>
       </section>
+      )}
 
       {/* =====================================================================
           10. FOOTER

@@ -3,17 +3,18 @@ import { useApp } from '../context/AppContext';
 import { IMAGES, INITIAL_VIDEOS } from '../data/instituteCatalog';
 import { SafeImage } from '../components/SafeImage';
 import { ChangePasswordCard } from '../components/ChangePasswordCard';
-import { TimezoneCode } from '../types';
+import { fetchStudentDashboardApi } from '../services/apiService';
+import { FeatureKey, StudentDashboardPayload, TimezoneCode } from '../types';
 import { resolveFeatureAccess } from '../services/accessService';
 import { sendLiveClassroomMessage, subscribeLiveMessages } from '../services/dbService';
 
 type IntlTab = 'dashboard' | 'notes' | 'tests' | 'live' | 'labs' | 'lectures' | 'signin';
 
-const TZ_MAP: Record<TimezoneCode, { bio: string; chem: string; math: string; city: string }> = {
-  GST: { bio: '05:30 PM GST', chem: '07:00 PM GST', math: '08:30 PM GST', city: 'Dubai / UAE' },
-  GMT: { bio: '01:30 PM GMT', chem: '03:00 PM GMT', math: '04:30 PM GMT', city: 'London / UK' },
-  SGT: { bio: '09:30 PM SGT', chem: '11:00 PM SGT', math: '12:30 AM SGT', city: 'Singapore' },
-  EST: { bio: '08:30 AM EST', chem: '10:00 AM EST', math: '11:30 AM EST', city: 'New York / US' },
+const TZ_MAP: Record<TimezoneCode, { city: string }> = {
+  GST: { city: 'Dubai / UAE' },
+  GMT: { city: 'London / UK' },
+  SGT: { city: 'Singapore' },
+  EST: { city: 'New York / US' },
 };
 
 export const InternationalStudentPortal: React.FC = () => {
@@ -25,7 +26,6 @@ export const InternationalStudentPortal: React.FC = () => {
     setTimezone,
     launchSimulation,
     featureAccess,
-    studentOverrides,
     accessGrants,
     studyMaterials,
     videoProgress,
@@ -33,6 +33,8 @@ export const InternationalStudentPortal: React.FC = () => {
   } = useApp();
   const [activeTab, setActiveTab] = useState<IntlTab>('dashboard');
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [dashboard, setDashboard] = useState<StudentDashboardPayload | null>(null);
+  const [loadingDashboard, setLoadingDashboard] = useState(false);
 
   // Notes & PDFs tab filters + viewer
   const [noteQuery, setNoteQuery] = useState('');
@@ -41,13 +43,33 @@ export const InternationalStudentPortal: React.FC = () => {
   const [pdfPage, setPdfPage] = useState(1);
 
   // Live Classroom Q&A backed by Firestore
-  const [qaMessages, setQaMessages] = useState<Array<{ id?: string; sender: string; text: string }>>([
-    { sender: 'Chand Sir', text: 'Welcome global batch! Observe the double circulation valve animation.' },
-  ]);
+  const [qaMessages, setQaMessages] = useState<Array<{ id?: string; sender: string; text: string }>>([]);
   const [qaInput, setQaInput] = useState('');
 
   // Recorded Lectures tab
   const [activeIntlVideo, setActiveIntlVideo] = useState(INITIAL_VIDEOS[0]);
+
+  useEffect(() => {
+    let active = true;
+    if (!currentUser) {
+      setDashboard(null);
+      return;
+    }
+    setLoadingDashboard(true);
+    fetchStudentDashboardApi()
+      .then((data) => {
+        if (active) setDashboard(data);
+      })
+      .catch(() => {
+        // Graceful fallback
+      })
+      .finally(() => {
+        if (active) setLoadingDashboard(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [currentUser?.uid, currentUser?.studentId]);
 
   useEffect(() => {
     if (!currentUser?.emailVerified) return;
@@ -67,13 +89,61 @@ export const InternationalStudentPortal: React.FC = () => {
 
   const selectedPdf = studyMaterials.find((m) => m.id === selectedPdfId) || studyMaterials[0];
   const tzData = TZ_MAP[timezone];
-  const notesAccess = resolveFeatureAccess({
-    featureKey: 'notes',
-    globalConfig: featureAccess,
-    studentOverrides: studentOverrides.zara,
-    grants: accessGrants,
-    user: currentUser,
-  });
+
+  const getIntlAccess = (key: FeatureKey) => {
+    const serverRule = dashboard?.effectiveFeatures?.find((f) => f.featureKey === key);
+    if (serverRule && !serverRule.visibleToStudent) {
+      return {
+        allowed: false,
+        badgeText: 'Restricted',
+        badgeClass: 'bg-light-error-container text-light-on-error-container',
+      };
+    }
+    const mergedGlobal = serverRule ? { ...featureAccess, [key]: serverRule.effectiveMode } : featureAccess;
+    return resolveFeatureAccess({
+      featureKey: key,
+      globalConfig: mergedGlobal,
+      grants: accessGrants,
+      user: currentUser,
+    });
+  };
+  const notesAccess = getIntlAccess('notes');
+
+  const att = dashboard?.attendanceSummary;
+  const attDisplay =
+    att && att.attendancePct !== null ? `${att.attendancePct}%` : loadingDashboard ? '...' : '0%';
+  const attSub =
+    att && att.totalMarked > 0
+      ? `${att.presentCount + att.lateCount} / ${att.totalMarked} Live Sessions`
+      : 'No Sessions Marked';
+
+  const attempts = dashboard?.recentAttempts || [];
+  const scoredAttempts = attempts.filter((a) => a.maxScore > 0);
+  const avgPct =
+    scoredAttempts.length > 0
+      ? Math.round(
+          scoredAttempts.reduce((acc, a) => acc + (a.totalScore / a.maxScore) * 100, 0) / scoredAttempts.length
+        )
+      : null;
+
+  const subjectStatsMap = new Map<string, { sumPct: number; count: number }>();
+  for (const a of scoredAttempts) {
+    const subj = a.subject || 'General';
+    const cur = subjectStatsMap.get(subj) || { sumPct: 0, count: 0 };
+    cur.sumPct += (a.totalScore / a.maxScore) * 100;
+    cur.count += 1;
+    subjectStatsMap.set(subj, cur);
+  }
+  const subjectMasteryRows = Array.from(subjectStatsMap.entries()).map(([subject, stat]) => ({
+    subject,
+    pct: Math.round(stat.sumPct / stat.count),
+  }));
+
+  const profile = dashboard?.profile;
+  const upcomingLive = dashboard?.upcomingLiveClasses || [];
+  const timetableSlots = dashboard?.timetable || [];
+  const mentorName = dashboard?.batch?.teacherName || 'Assigned Faculty Mentor';
+  const showChandPhoto = mentorName.toLowerCase().includes('chand');
 
   const handleSendQa = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -175,18 +245,19 @@ export const InternationalStudentPortal: React.FC = () => {
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <h1 className="font-display text-lg text-light-primary truncate">
-                  Welcome, {currentUser?.displayName || 'International Scholar'}
+                  Welcome, {profile?.displayName || currentUser?.displayName || 'International Scholar'}
                 </h1>
-                {currentUser?.admissionStatus && (
+                {(profile?.admissionStatus || currentUser?.admissionStatus) && (
                   <span className="px-2 py-0.5 rounded-full bg-light-primary-container text-light-on-primary-container font-label text-[10px] font-bold">
-                    {currentUser.admissionStatus}
+                    {profile?.admissionStatus || currentUser?.admissionStatus}
                   </span>
                 )}
               </div>
               <p className="text-xs text-light-on-surface-variant truncate">
-                {currentUser?.studentId ? `${currentUser.studentId} • ` : ''}
-                {currentUser?.curriculum === 'a_level' ? 'Cambridge A-Level' : 'Cambridge IGCSE'} •{' '}
-                {currentUser?.academicSession || '2026-27'} • {tzData.city} ({timezone})
+                {profile?.studentId || currentUser?.studentId ? `${profile?.studentId || currentUser?.studentId} • ` : ''}
+                {profile?.board || (currentUser?.curriculum === 'a_level' ? 'Cambridge A-Level' : 'Cambridge IGCSE')} •{' '}
+                {profile?.academicSession || currentUser?.academicSession || '2026-27'} •{' '}
+                {profile?.city ? `${profile.city}, ${profile.country}` : `${tzData.city} (${timezone})`}
               </p>
             </div>
           </div>
@@ -212,29 +283,39 @@ export const InternationalStudentPortal: React.FC = () => {
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 <div className="rounded-xl bg-light-surface-container-lowest border border-light-outline-variant/60 p-4">
                   <p className="font-label text-xs text-light-on-surface-variant">Global Attendance</p>
-                  <p className="font-display text-2xl text-light-primary tabular-nums mt-1">97.8%</p>
-                  <span className="text-[11px] text-success font-semibold">44 / 45 Live Sessions</span>
+                  <p className="font-display text-2xl text-light-primary tabular-nums mt-1">{attDisplay}</p>
+                  <span className="text-[11px] text-success font-semibold">{attSub}</span>
                 </div>
                 <div className="rounded-xl bg-light-surface-container-lowest border border-light-outline-variant/60 p-4">
-                  <p className="font-label text-xs text-light-on-surface-variant">IGCSE Mock Avg</p>
-                  <p className="font-display text-2xl text-light-primary tabular-nums mt-1">91.4%</p>
-                  <span className="text-[11px] text-light-secondary font-semibold">A* Projected Grade</span>
+                  <p className="font-label text-xs text-light-on-surface-variant">CBT Exam Average</p>
+                  <p className="font-display text-2xl text-light-primary tabular-nums mt-1">
+                    {avgPct !== null ? `${avgPct}%` : '—'}
+                  </p>
+                  <span className="text-[11px] text-light-secondary font-semibold">
+                    {scoredAttempts.length > 0 ? `${scoredAttempts.length} Attempt(s) Recorded` : 'No CBT Attempts Yet'}
+                  </span>
                 </div>
                 <div className="rounded-xl bg-light-surface-container-lowest border border-light-outline-variant/60 p-4">
                   <p className="font-label text-xs text-light-on-surface-variant">Notes &amp; PDFs</p>
                   <p className="font-display text-2xl text-light-primary tabular-nums mt-1">
-                    {studyMaterials.length} Packs
+                    {dashboard?.resourceCounts.materialsCount ?? studyMaterials.length} Packs
                   </p>
                   <span className={`inline-block mt-1 px-2 py-0.5 rounded font-label text-[10px] font-semibold ${notesAccess.badgeClass}`}>
                     {notesAccess.badgeText}
                   </span>
                 </div>
                 <div className="rounded-xl bg-light-surface-container-lowest border border-light-outline-variant/60 p-4">
-                  <p className="font-label text-xs text-light-on-surface-variant">Lectures Tracked</p>
+                  <p className="font-label text-xs text-light-on-surface-variant">Fee Summary</p>
                   <p className="font-display text-2xl text-light-primary tabular-nums mt-1">
-                    {Object.keys(videoProgress).length} / {INITIAL_VIDEOS.length}
+                    {dashboard?.feeSummary
+                      ? dashboard.feeSummary.feeDue > 0
+                        ? `₹${dashboard.feeSummary.feeDue.toLocaleString('en-IN')} Due`
+                        : 'Cleared'
+                      : `${Object.keys(videoProgress).length} Tracked`}
                   </p>
-                  <span className="text-[11px] text-light-tertiary font-semibold">Firestore Synced</span>
+                  <span className="text-[11px] text-light-tertiary font-semibold">
+                    {dashboard?.feeSummary?.latestReceiptNo || dashboard?.feeSummary?.feeStatus || 'Synced'}
+                  </span>
                 </div>
               </div>
 
@@ -242,7 +323,7 @@ export const InternationalStudentPortal: React.FC = () => {
                 <div className="lg:col-span-2 rounded-xl bg-light-surface-container-lowest border border-light-outline-variant/60 p-5 space-y-4">
                   <div className="flex items-center justify-between">
                     <h2 className="font-title text-base font-bold text-light-primary">
-                      Live Schedule ({timezone} Local Time)
+                      Live &amp; Batch Schedule ({timezone} Local View)
                     </h2>
                     <button
                       type="button"
@@ -252,47 +333,68 @@ export const InternationalStudentPortal: React.FC = () => {
                       Enter Live Classroom →
                     </button>
                   </div>
-                  <div className="space-y-3 text-sm">
-                    <div className="p-3.5 rounded-lg bg-light-primary-container/35 border border-light-primary-container flex items-center justify-between gap-3">
-                      <div>
-                        <p className="font-bold text-light-primary">IGCSE Biology (0610) — Human Heart &amp; Circulation</p>
-                        <p className="text-xs text-light-on-surface-variant">Chand Sir • Live Whiteboard + 3D Cell Lab</p>
-                      </div>
-                      <span className="font-mono text-xs font-bold text-light-secondary shrink-0">{tzData.bio}</span>
+                  {upcomingLive.length === 0 && timetableSlots.length === 0 ? (
+                    <div className="p-4 rounded-lg bg-light-surface-container-low text-xs text-light-on-surface-variant">
+                      {dashboard?.batch?.scheduleSummary
+                        ? `${dashboard.batch.name}: ${dashboard.batch.scheduleSummary}`
+                        : 'No live sessions or timetable slots scheduled yet for your global batch.'}
                     </div>
-                    <div className="p-3.5 rounded-lg bg-light-surface-container-low flex items-center justify-between gap-3">
-                      <div>
-                        <p className="font-bold text-light-primary">IGCSE Chemistry (0620) — Polar Covalent H₂O</p>
-                        <p className="text-xs text-light-on-surface-variant">Prof. Vivek Narayan • Interactive Molecule Lab</p>
-                      </div>
-                      <span className="font-mono text-xs font-semibold text-light-primary shrink-0">{tzData.chem}</span>
+                  ) : (
+                    <div className="space-y-3 text-sm">
+                      {upcomingLive.map((cls) => (
+                        <div
+                          key={cls.sessionId}
+                          className="p-3.5 rounded-lg bg-light-primary-container/35 border border-light-primary-container flex items-center justify-between gap-3"
+                        >
+                          <div>
+                            <p className="font-bold text-light-primary">{cls.title}</p>
+                            <p className="text-xs text-light-on-surface-variant">
+                              {cls.teacherName} • {cls.subject} • {cls.status}
+                            </p>
+                          </div>
+                          <span className="font-mono text-xs font-bold text-light-secondary shrink-0">
+                            {cls.scheduledAt.slice(0, 16).replace('T', ' ')}
+                          </span>
+                        </div>
+                      ))}
+                      {timetableSlots.map((slot) => (
+                        <div
+                          key={slot.slotId}
+                          className="p-3.5 rounded-lg bg-light-surface-container-low flex items-center justify-between gap-3"
+                        >
+                          <div>
+                            <p className="font-bold text-light-primary">
+                              {slot.subject} ({slot.dayOfWeek})
+                            </p>
+                            <p className="text-xs text-light-on-surface-variant">{slot.teacherName}</p>
+                          </div>
+                          <span className="font-mono text-xs font-semibold text-light-primary shrink-0">
+                            {slot.startTimeIst}–{slot.endTimeIst} IST
+                          </span>
+                        </div>
+                      ))}
                     </div>
-                    <div className="p-3.5 rounded-lg bg-light-surface-container-low flex items-center justify-between gap-3">
-                      <div>
-                        <p className="font-bold text-light-primary">IGCSE Extended Math (0580) — Trigonometry</p>
-                        <p className="text-xs text-light-on-surface-variant">Yusuf sir • Past Paper Walkthrough</p>
-                      </div>
-                      <span className="font-mono text-xs font-semibold text-light-primary shrink-0">{tzData.math}</span>
-                    </div>
-                  </div>
+                  )}
                 </div>
 
                 {/* Global Mentor */}
                 <div className="rounded-xl bg-light-surface-container-lowest border border-light-outline-variant/60 p-5 flex flex-col justify-between gap-4">
                   <div className="space-y-3">
                     <span className="px-2.5 py-0.5 rounded-full bg-light-primary-container text-light-on-primary-container font-label text-[11px] font-semibold">
-                      Assigned Global Mentor
+                      Assigned Global Batch
                     </span>
                     <div className="flex items-center gap-3">
                       <SafeImage
-                        src={IMAGES.chandSir}
-                        alt="Chand Sir"
+                        src={showChandPhoto ? IMAGES.chandSir : IMAGES.logo}
+                        alt={mentorName}
                         className="w-11 h-11 rounded-full object-cover object-top border border-light-outline-variant shrink-0"
-                        fallbackText="CS"
+                        fallbackText={mentorName.slice(0, 2).toUpperCase()}
                       />
                       <div>
-                        <p className="font-title text-sm font-bold text-light-primary">Chand Sir</p>
-                        <p className="text-xs text-light-on-surface-variant">Lead Science &amp; IGCSE Mentor</p>
+                        <p className="font-title text-sm font-bold text-light-primary">{mentorName}</p>
+                        <p className="text-xs text-light-on-surface-variant">
+                          {dashboard?.batch?.name || 'Global Online Academy'} • {profile?.board || 'IGCSE / A-Level'}
+                        </p>
                       </div>
                     </div>
                     <p className="text-xs text-light-on-surface-variant">
@@ -412,55 +514,65 @@ export const InternationalStudentPortal: React.FC = () => {
           {activeTab === 'tests' && (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
               <div className="rounded-xl bg-light-surface-container-lowest border border-light-outline-variant/60 p-5 space-y-4">
-                <h2 className="font-title text-base font-bold text-light-primary">IGCSE Timed Mock Series</h2>
+                <h2 className="font-title text-base font-bold text-light-primary">Assigned CBT Exams &amp; Mocks</h2>
                 <div className="space-y-3 text-sm">
-                  <div className="p-4 rounded-lg bg-light-surface-container-low flex items-center justify-between">
-                    <div>
-                      <p className="font-bold text-light-primary">Biology 0610 — Paper 2 &amp; 4 Combined</p>
-                      <p className="text-xs text-light-on-surface-variant">8 Strict MCQ (60s each) + 2 Subjective</p>
+                  {(dashboard?.exams || []).length === 0 ? (
+                    <div className="p-4 rounded-lg bg-light-surface-container-low flex items-center justify-between gap-3">
+                      <div>
+                        <p className="font-bold text-light-primary">Open Online Examination Portal</p>
+                        <p className="text-xs text-light-on-surface-variant">
+                          Practice or take scheduled CBT assessments for your curriculum.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => navigate('exam')}
+                        className="px-3.5 py-2 rounded-md bg-light-primary text-light-on-primary font-label text-xs font-semibold cursor-pointer"
+                      >
+                        Open CBT
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => navigate('exam')}
-                      className="px-3.5 py-2 rounded-md bg-light-primary text-light-on-primary font-label text-xs font-semibold cursor-pointer"
-                    >
-                      Start Exam
-                    </button>
-                  </div>
-                  <div className="p-4 rounded-lg bg-light-surface-container-low flex items-center justify-between">
-                    <div>
-                      <p className="font-bold text-light-primary">Chemistry 0620 — Stoichiometry &amp; Bonding</p>
-                      <p className="text-xs text-light-on-surface-variant">Camera Proctored CBT Assessment</p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => navigate('exam')}
-                      className="px-3.5 py-2 rounded-md border border-light-outline-variant text-light-primary font-label text-xs font-semibold cursor-pointer"
-                    >
-                      Launch CBT
-                    </button>
-                  </div>
+                  ) : (
+                    dashboard!.exams.map((ex) => (
+                      <div key={ex.examId} className="p-4 rounded-lg bg-light-surface-container-low flex items-center justify-between gap-3">
+                        <div>
+                          <p className="font-bold text-light-primary">{ex.title}</p>
+                          <p className="text-xs text-light-on-surface-variant">
+                            {ex.subject} • {ex.mode} • {ex.durationMinutes} min • {ex.totalMarks} marks
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => navigate('exam')}
+                          className="px-3.5 py-2 rounded-md bg-light-primary text-light-on-primary font-label text-xs font-semibold cursor-pointer"
+                        >
+                          Start Exam
+                        </button>
+                      </div>
+                    ))
+                  )}
                 </div>
               </div>
 
               <div className="rounded-xl bg-light-surface-container-lowest border border-light-outline-variant/60 p-5 space-y-4">
                 <h2 className="font-title text-base font-bold text-light-primary">Subject Mastery Analytics</h2>
-                {[
-                  { subject: 'Biology (0610)', pct: 94 },
-                  { subject: 'Chemistry (0620)', pct: 89 },
-                  { subject: 'Physics (0625)', pct: 86 },
-                  { subject: 'Extended Mathematics (0580)', pct: 92 },
-                ].map((row) => (
-                  <div key={row.subject} className="space-y-1.5">
-                    <div className="flex justify-between text-xs font-semibold">
-                      <span>{row.subject}</span>
-                      <span className="font-mono text-light-secondary">{row.pct}%</span>
+                {subjectMasteryRows.length === 0 ? (
+                  <p className="text-xs text-light-on-surface-variant">
+                    No CBT exam attempts recorded yet. Complete an exam to view subject-wise mastery percentages.
+                  </p>
+                ) : (
+                  subjectMasteryRows.map((row) => (
+                    <div key={row.subject} className="space-y-1.5">
+                      <div className="flex justify-between text-xs font-semibold">
+                        <span>{row.subject}</span>
+                        <span className="font-mono text-light-secondary">{row.pct}%</span>
+                      </div>
+                      <div className="h-2 rounded-full bg-light-surface-container overflow-hidden">
+                        <div className="h-full bg-light-secondary rounded-full" style={{ width: `${row.pct}%` }} />
+                      </div>
                     </div>
-                    <div className="h-2 rounded-full bg-light-surface-container overflow-hidden">
-                      <div className="h-full bg-light-secondary rounded-full" style={{ width: `${row.pct}%` }} />
-                    </div>
-                  </div>
-                ))}
+                  ))
+                )}
               </div>
             </div>
           )}

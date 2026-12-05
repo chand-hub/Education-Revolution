@@ -162,8 +162,10 @@ describe('Cloudflare Pages Functions Backend Audit & Parity', () => {
     const db = createInMemoryD1();
     const migrationSql = fs.readFileSync(path.resolve(process.cwd(), 'migrations/0001_eri_schema.sql'), 'utf8');
     const hardeningSql = fs.readFileSync(path.resolve(process.cwd(), 'migrations/0002_auth_hardening.sql'), 'utf8');
+    const masterUpgradeSql = fs.readFileSync(path.resolve(process.cwd(), 'migrations/0003_master_upgrade.sql'), 'utf8');
     await db.exec(migrationSql);
     await db.exec(hardeningSql);
+    await db.exec(masterUpgradeSql);
 
     // Ensure Argon2id on Edge Web Worker verifies cleanly in Express Node runtime too
     const edgeArgon = await hashPasswordArgon2id('ArgonEdgeParity@2026');
@@ -594,8 +596,560 @@ describe('Cloudflare Pages Functions Backend Audit & Parity', () => {
         .bind('pwr_request:203.0.113.77')
         .first<{ hits_json: string }>();
       assert.equal(JSON.parse(rateRow?.hits_json || '[]').length, 5);
+
+      // 9. Master Upgrade Phase 1 D1 parity: branch_manager, temp password enforcement, safe backup, 13-module feature flags
+      const mgrCreateRes = await callCf(env, 'POST', '/api/admin/staff', {
+        headers: { Authorization: `Bearer ${setupJson.token}` },
+        body: {
+          role: 'branch_manager',
+          fullName: 'Allalpatti CF Manager',
+          email: 'cf.manager@eri.edu.in',
+          branchId: 'allalpatti',
+          issueTemporaryPassword: true,
+        },
+      });
+      assert.equal(mgrCreateRes.status, 201);
+      const mgrCreated = (await mgrCreateRes.json()) as {
+        temporaryPassword?: string;
+        staff: { mustChangePassword: boolean; role: string; branchId: string };
+      };
+      assert.ok(mgrCreated.temporaryPassword?.startsWith('Eri!'));
+      assert.equal(mgrCreated.staff.role, 'branch_manager');
+      assert.equal(mgrCreated.staff.branchId, 'allalpatti');
+      assert.equal(mgrCreated.staff.mustChangePassword, true);
+
+      const mgrLoginRes = await callCf(env, 'POST', '/api/auth/admin/login', {
+        body: { identifier: 'cf.manager@eri.edu.in', password: mgrCreated.temporaryPassword },
+      });
+      assert.equal(mgrLoginRes.status, 200);
+      const mgrLogin = (await mgrLoginRes.json()) as { token: string; user: { mustChangePassword: boolean } };
+      assert.equal(mgrLogin.user.mustChangePassword, true);
+
+      const mgrChangePwd = await callCf(env, 'POST', '/api/auth/change-password', {
+        headers: { Authorization: `Bearer ${mgrLogin.token}` },
+        body: {
+          currentPassword: mgrCreated.temporaryPassword,
+          newPassword: 'CfManagerPass@2026',
+          confirmPassword: 'CfManagerPass@2026',
+        },
+      });
+      assert.equal(mgrChangePwd.status, 200);
+      const mgrToken = ((await mgrChangePwd.json()) as { token: string }).token;
+
+      // Sobhan student should not be visible or editable by Allalpatti manager
+      const mgrStudentsRes = await callCf(env, 'GET', '/api/admin/students', {
+        headers: { Authorization: `Bearer ${mgrToken}` },
+      });
+      assert.equal(mgrStudentsRes.status, 200);
+      const mgrStudents = (await mgrStudentsRes.json()) as { students: Array<{ branch_id: string }> };
+      assert.equal(mgrStudents.students.length, 0);
+      assert.equal(
+        (await callCf(env, 'GET', '/api/admin/backup', { headers: { Authorization: `Bearer ${mgrToken}` } })).status,
+        403
+      );
+
+      // Super Admin backup succeeds and omits password hashes & tokens
+      const cfBackupRes = await callCf(env, 'GET', '/api/admin/backup', {
+        headers: { Authorization: `Bearer ${setupJson.token}` },
+      });
+      assert.equal(cfBackupRes.status, 200);
+      const cfBackupJson = (await cfBackupRes.json()) as { tables: Record<string, unknown[]> };
+      const cfTablesText = JSON.stringify(cfBackupJson.tables);
+      assert.ok(!cfTablesText.includes('password_hash'));
+      assert.ok(!cfTablesText.includes('$argon2id$'));
+      assert.ok(!cfTablesText.includes('token_hash'));
+      assert.ok(!cfTablesText.includes('otp_challenges'));
+
+      // 13 Feature flags & visibility rules on D1
+      const cfFlagsRes = await callCf(env, 'GET', '/api/feature-flags');
+      assert.equal(cfFlagsRes.status, 200);
+      const cfFlags = (await cfFlagsRes.json()) as { flags: Array<{ featureKey: string }> };
+      assert.equal(cfFlags.flags.length, 13);
+
+      const cfFlagPut = await callCf(env, 'PUT', '/api/admin/feature-flags', {
+        headers: { Authorization: `Bearer ${setupJson.token}` },
+        body: {
+          featureKey: 'virtual_labs',
+          mode: 'paid',
+          enabled: true,
+          visibilityRules: { classes: ['Class 12'], boards: ['CBSE'], branches: ['sobhan'], batches: [] },
+        },
+      });
+      assert.equal(cfFlagPut.status, 200);
+      const cfFlagPutJson = (await cfFlagPut.json()) as {
+        flags: Array<{ featureKey: string; mode: string; visibilityRules: { classes: string[] } }>;
+      };
+      const cfLabs = cfFlagPutJson.flags.find((f) => f.featureKey === 'virtual_labs');
+      assert.equal(cfLabs?.mode, 'paid');
+      assert.deepEqual(cfLabs?.visibilityRules.classes, ['Class 12']);
+
+      // 10. Master Upgrade Phase 2 D1 parity: Extended Enquiry CRM, Batches, Manual Student Onboarding & Fee Ledger
+      const cfEnq1 = await callCf(env, 'POST', '/api/enquiries', {
+        body: {
+          studentName: 'CF Lead One',
+          guardianName: 'CF Guardian',
+          phone: '9988001122',
+          program: 'Class 12 Biology',
+          board: 'Other',
+          otherBoard: 'ICSE Board',
+          district: 'Darbhanga',
+          state: 'Bihar',
+          subjects: ['Biology'],
+          branchName: 'Sobhan Branch',
+          studyMode: 'Offline Classroom',
+        },
+      });
+      assert.equal(cfEnq1.status, 201);
+      const cfEnq1Json = (await cfEnq1.json()) as { enquiryId: string };
+
+      const cfBatchCreate = await callCf(env, 'POST', '/api/batches', {
+        headers: { Authorization: `Bearer ${setupJson.token}` },
+        body: { name: 'CF-Bio-1', branchId: 'sobhan', classLevel: 'Class 12', board: 'CBSE', capacity: 1 },
+      });
+      assert.equal(cfBatchCreate.status, 201);
+
+      const cfConv = await callCf(env, 'POST', `/api/admin/enquiries/${cfEnq1Json.enquiryId}/convert`, {
+        headers: { Authorization: `Bearer ${setupJson.token}` },
+        body: { branchId: 'sobhan', classId: 'Class 12', batchId: 'CF-Bio-1' },
+      });
+      assert.equal(cfConv.status, 201);
+
+      const cfManualStu = await callCf(env, 'POST', '/api/admin/students', {
+        headers: { Authorization: `Bearer ${setupJson.token}` },
+        body: {
+          fullName: 'CF Manual Scholar',
+          phoneNumber: '9988003344',
+          branchId: 'sobhan',
+          classId: 'Class 12',
+          batchId: 'CF-Bio-1',
+          feeAmount: 4000,
+          discountAmount: 500,
+          paidAmount: 1500,
+        },
+      });
+      assert.equal(cfManualStu.status, 201);
+      const cfManualData = (await cfManualStu.json()) as {
+        studentId: string;
+        temporaryPassword: string;
+        batchCapacityWarning: string | null;
+      };
+      assert.ok(cfManualData.temporaryPassword.startsWith('Eri!'));
+      assert.ok(cfManualData.batchCapacityWarning?.includes('CF-Bio-1'));
+
+      const cfLedger = (await (
+        await callCf(env, 'GET', `/api/fees/ledger?studentId=${cfManualData.studentId}`, {
+          headers: { Authorization: `Bearer ${setupJson.token}` },
+        })
+      ).json()) as { entries: Array<{ ledgerId: string; status: string; dueAmount: number }> };
+      assert.equal(cfLedger.entries.length, 1);
+      assert.equal(cfLedger.entries[0].status, 'Partial');
+      assert.equal(cfLedger.entries[0].dueAmount, 2000);
+
+      const cfPayFinish = await callCf(env, 'PATCH', `/api/fees/ledger/${cfLedger.entries[0].ledgerId}`, {
+        headers: { Authorization: `Bearer ${setupJson.token}` },
+        body: { addPaymentAmount: 2000, paymentMethod: 'Cash / Counter' },
+      });
+      assert.equal(cfPayFinish.status, 200);
+      const cfPayJson = (await cfPayFinish.json()) as { entry: { status: string; dueAmount: number } };
+      assert.equal(cfPayJson.entry.status, 'Paid');
+      assert.equal(cfPayJson.entry.dueAmount, 0);
+
+      // Phase 3 Cloudflare Parity: Analytics, Teacher Zero-Financial Privacy, Attendance & Student Dashboard
+      const cfAnalytics = await callCf(env, 'GET', '/api/admin/analytics', {
+        headers: { Authorization: `Bearer ${setupJson.token}` },
+      });
+      assert.equal(cfAnalytics.status, 200);
+      const cfAnJson = (await cfAnalytics.json()) as {
+        counts: { totalStudents: number };
+        feeTotals: { totalCollected: number };
+      };
+      assert.ok(cfAnJson.counts.totalStudents >= 2);
+      assert.equal(cfAnJson.feeTotals.totalCollected, 3500);
+
+      const cfTeacher = (await (
+        await callCf(env, 'POST', '/api/admin/staff', {
+          headers: { Authorization: `Bearer ${setupJson.token}` },
+          body: {
+            role: 'teacher',
+            fullName: 'CF Faculty P3',
+            email: 'cf.teacher.p3@eri.edu.in',
+            subject: 'Biology',
+            branchId: 'sobhan',
+            issueTemporaryPassword: true,
+          },
+        })
+      ).json()) as { temporaryPassword: string };
+
+      const cfTLogin = (await (
+        await callCf(env, 'POST', '/api/auth/teacher/login', {
+          body: { identifier: 'cf.teacher.p3@eri.edu.in', password: cfTeacher.temporaryPassword },
+        })
+      ).json()) as { token: string };
+
+      const cfTDash = await callCf(env, 'GET', '/api/teacher/dashboard', {
+        headers: { Authorization: `Bearer ${cfTLogin.token}` },
+      });
+      assert.equal(cfTDash.status, 200);
+      const cfTDashRaw = await cfTDash.text();
+      assert.ok(!cfTDashRaw.includes('feeStatus'));
+      assert.ok(!cfTDashRaw.includes('feeAmount'));
+      assert.ok(!cfTDashRaw.includes('feePaid'));
+
+      const cfAttPost = await callCf(env, 'POST', '/api/attendance', {
+        headers: { Authorization: `Bearer ${cfTLogin.token}` },
+        body: {
+          dateKey: '2026-12-01',
+          batchId: 'CF-Bio-1',
+          branchId: 'sobhan',
+          records: [{ studentId: cfManualData.studentId, studentName: 'CF Manual Scholar', status: 'Present' }],
+        },
+      });
+      assert.equal(cfAttPost.status, 200);
+
+      const cfStuLogin = (await (
+        await callCf(env, 'POST', '/api/auth/student/login', {
+          body: { phoneNumber: '9988003344', countryCode: '+91', password: cfManualData.temporaryPassword },
+        })
+      ).json()) as { token: string };
+
+      const cfFlagRestrictLabs = await callCf(env, 'PUT', '/api/admin/feature-flags', {
+        headers: { Authorization: `Bearer ${setupJson.token}` },
+        body: {
+          featureKey: 'labs',
+          mode: 'free',
+          enabled: true,
+          visibilityRules: { classes: [], boards: [], branches: ['allalpatti'], batches: [] },
+        },
+      });
+      assert.equal(cfFlagRestrictLabs.status, 200);
+
+      const cfStuDashRes = await callCf(env, 'GET', '/api/student/dashboard', {
+        headers: { Authorization: `Bearer ${cfStuLogin.token}` },
+      });
+      assert.equal(cfStuDashRes.status, 200);
+      const cfStuDash = (await cfStuDashRes.json()) as {
+        attendanceSummary: { attendancePct: number };
+        feeSummary: { feePaid: number; feeStatus: string };
+        effectiveFeatures: Array<{ featureKey: string; visibleToStudent: boolean }>;
+      };
+      assert.equal(cfStuDash.attendanceSummary.attendancePct, 100);
+      assert.equal(cfStuDash.feeSummary.feePaid, 3500);
+      assert.equal(cfStuDash.feeSummary.feeStatus, 'Paid');
+      assert.equal(cfStuDash.effectiveFeatures.find((f) => f.featureKey === 'labs')?.visibleToStudent, false);
+
+      // 11. Master Upgrade Phase 4 D1 parity: 6-type Question Bank import, Dual-Mode Practice/Live Test, negative marking & subjective grading
+      const cfCsv = [
+        'questionType,subject,classLevel,board,topic,difficulty,marks,negativeMarks,prompt,options,matchPairs,correctAnswer,explanation,rubric',
+        'mcq,Physics,Class 12,CBSE,Optics,Easy,2,0.5,Unit of refractive index?,Dimensionless|Meter|Second|Watt,,0,Ratio of speeds.,',
+        'true_false,Biology,Class 10,CBSE,Cells,Easy,1,0.25,Ribosomes synthesize proteins.,,,true,Site of translation.,',
+        'fill_blank,Chemistry,Class 10,CBSE,Acids,Medium,2,0.5,Chemical formula of water is ____.,,,H2O|h2o,Two H and one O.,',
+        'short_answer,Physics,Class 12,CBSE,Current,Medium,2,0,SI unit of resistance?,,,ohm,V/I = R,',
+        'long_answer,Biology,Class 12,CBSE,Genetics,Hard,5,0,Explain Central Dogma.,,,DNA -> RNA -> Protein,Award 5M for full flow',
+        'matching,Chemistry,Class 11,CBSE,Elements,Medium,4,0.5,Match symbols.,,Gold=Au|Silver=Ag,Gold=Au|Silver=Ag,Latin names,',
+      ].join('\n');
+
+      const cfImportRes = await callCf(env, 'POST', '/api/question-bank/import', {
+        headers: { Authorization: `Bearer ${cfTLogin.token}` },
+        body: { csvText: cfCsv },
+      });
+      assert.equal(cfImportRes.status, 201);
+      const cfImport = (await cfImportRes.json()) as {
+        importedCount: number;
+        questions: Array<{ questionId: string; questionType: string }>;
+      };
+      assert.equal(cfImport.importedCount, 6);
+      const cfQIds = cfImport.questions.map((q) => q.questionId);
+      const cfMcqId = cfImport.questions.find((q) => q.questionType === 'mcq')!.questionId;
+      const cfLongId = cfImport.questions.find((q) => q.questionType === 'long_answer')!.questionId;
+      const cfMatchId = cfImport.questions.find((q) => q.questionType === 'matching')!.questionId;
+
+      const cfLiveExamRes = await callCf(env, 'POST', '/api/exams', {
+        headers: { Authorization: `Bearer ${cfTLogin.token}` },
+        body: {
+          title: 'CF Live Test Phase 4',
+          mode: 'live_test',
+          branchId: 'sobhan',
+          classLevel: 'Class 12',
+          board: 'CBSE',
+          subject: 'Science',
+          durationMinutes: 30,
+          negativeMarking: true,
+          showAnswersAfterClose: false,
+          questionIds: cfQIds,
+        },
+      });
+      assert.equal(cfLiveExamRes.status, 201);
+      const cfLiveExamId = ((await cfLiveExamRes.json()) as { exam: { examId: string } }).exam.examId;
+
+      const cfStartLive = await callCf(env, 'POST', `/api/exams/${cfLiveExamId}/start`, {
+        headers: { Authorization: `Bearer ${cfStuLogin.token}` },
+        body: {},
+      });
+      assert.equal(cfStartLive.status, 200);
+      const cfStartRaw = await cfStartLive.text();
+      assert.ok(!cfStartRaw.includes('correctAnswer'));
+      const cfAttemptId = (JSON.parse(cfStartRaw) as { attempt: { attemptId: string } }).attempt.attemptId;
+
+      // Practice check blocked 403 on Live Test
+      const cfLiveCheckBlocked = await callCf(env, 'POST', `/api/exams/attempts/${cfAttemptId}/check`, {
+        headers: { Authorization: `Bearer ${cfStuLogin.token}` },
+        body: { questionId: cfMcqId, answer: 0 },
+      });
+      assert.equal(cfLiveCheckBlocked.status, 403);
+
+      // Submit Live Test (wrong MCQ = -0.5, matching correct = +4 => autoScore 3.5)
+      const cfSubmitLive = await callCf(env, 'POST', `/api/exams/attempts/${cfAttemptId}/submit`, {
+        headers: { Authorization: `Bearer ${cfStuLogin.token}` },
+        body: {
+          answers: {
+            [cfMcqId]: 2,
+            [cfMatchId]: { Gold: 'Au', Silver: 'Ag' },
+            [cfLongId]: 'DNA transcribes to mRNA and translates into protein.',
+          },
+        },
+      });
+      assert.equal(cfSubmitLive.status, 200);
+      const cfSubmitJson = (await cfSubmitLive.json()) as {
+        answerKeyHidden: boolean;
+        attempt: { autoScore: number; evaluationStatus: string };
+      };
+      assert.equal(cfSubmitJson.answerKeyHidden, true);
+      assert.equal(cfSubmitJson.attempt.autoScore, 3.5);
+      assert.equal(cfSubmitJson.attempt.evaluationStatus, 'pending_review');
+
+      const cfGradeRes = await callCf(env, 'POST', `/api/exams/attempts/${cfAttemptId}/grade`, {
+        headers: { Authorization: `Bearer ${cfTLogin.token}` },
+        body: { grades: { [cfLongId]: { marks: 4, feedback: 'Accurate flow!' } } },
+      });
+      assert.equal(cfGradeRes.status, 200);
+      const cfGradeJson = (await cfGradeRes.json()) as {
+        attempt: { manualScore: number; totalScore: number; evaluationStatus: string };
+      };
+      assert.equal(cfGradeJson.attempt.manualScore, 4);
+      assert.equal(cfGradeJson.attempt.totalScore, 7.5);
+      assert.equal(cfGradeJson.attempt.evaluationStatus, 'graded');
+
+      // 12. Master Upgrade Phase 5 D1 parity: Live Classes, Multi-Page Whiteboard, Timetable, Materials, Videos & Assignments
+      const cfLcRes = await callCf(env, 'POST', '/api/live-classes', {
+        headers: { Authorization: `Bearer ${cfTLogin.token}` },
+        body: { title: 'CF Live Optics', subject: 'Physics', classLevel: 'Class 12', status: 'live' },
+      });
+      assert.equal(cfLcRes.status, 201);
+      const cfLcId = ((await cfLcRes.json()) as { session: { sessionId: string } }).session.sessionId;
+
+      const cfWbPut = await callCf(env, 'PUT', `/api/live-classes/${cfLcId}/whiteboard`, {
+        headers: { Authorization: `Bearer ${cfTLogin.token}` },
+        body: {
+          currentPage: 1,
+          pages: [
+            { pageId: 'cf-p1', title: 'Page 1', background: 'white', strokes: [] },
+            {
+              pageId: 'cf-p2',
+              title: 'Page 2',
+              background: 'graph',
+              strokes: [{ id: 'stk1', tool: 'rect', color: '#BA1A1A', width: 4, points: [{ x: 10, y: 10 }, { x: 80, y: 60 }] }],
+            },
+          ],
+        },
+      });
+      assert.equal(cfWbPut.status, 200);
+      const cfWbGet = (await (
+        await callCf(env, 'GET', `/api/live-classes/${cfLcId}/whiteboard`, {
+          headers: { Authorization: `Bearer ${cfStuLogin.token}` },
+        })
+      ).json()) as { whiteboard: { currentPage: number; pages: Array<{ pageId: string }> } };
+      assert.equal(cfWbGet.whiteboard.currentPage, 1);
+      assert.equal(cfWbGet.whiteboard.pages.length, 2);
+
+      const cfMsgRes = await callCf(env, 'POST', `/api/live-classes/${cfLcId}/messages`, {
+        headers: { Authorization: `Bearer ${cfStuLogin.token}` },
+        body: { body: 'Question on Snell Law', messageType: 'chat' },
+      });
+      assert.equal(cfMsgRes.status, 201);
+
+      const cfAttLcRes = await callCf(env, 'POST', `/api/live-classes/${cfLcId}/attendance`, {
+        headers: { Authorization: `Bearer ${cfStuLogin.token}` },
+        body: { status: 'Present' },
+      });
+      assert.equal(cfAttLcRes.status, 201);
+
+      const cfTtRes = await callCf(env, 'POST', '/api/timetable', {
+        headers: { Authorization: `Bearer ${cfTLogin.token}` },
+        body: {
+          branchId: 'sobhan',
+          batchId: 'CF-Bio-1',
+          classLevel: 'Class 12',
+          subject: 'Physics',
+          dayOfWeek: 'Sat',
+          startTimeIst: '10:00 AM',
+          endTimeIst: '11:30 AM',
+        },
+      });
+      assert.equal(cfTtRes.status, 201);
+
+      const cfMatRes = await callCf(env, 'POST', '/api/materials', {
+        headers: { Authorization: `Bearer ${cfTLogin.token}` },
+        body: { title: 'CF Optics Guide', classLevel: 'Class 12', subject: 'Physics', materialType: 'PDF Notes' },
+      });
+      assert.equal(cfMatRes.status, 201);
+
+      const cfVidRes = await callCf(env, 'POST', '/api/videos', {
+        headers: { Authorization: `Bearer ${cfTLogin.token}` },
+        body: { title: 'CF Ray Optics Video', classLevel: 'Class 12', subject: 'Physics' },
+      });
+      assert.equal(cfVidRes.status, 201);
+      const cfVidId = ((await cfVidRes.json()) as { video: { videoId: string } }).video.videoId;
+      const cfVpRes = await callCf(env, 'POST', '/api/videos/progress', {
+        headers: { Authorization: `Bearer ${cfStuLogin.token}` },
+        body: { videoId: cfVidId, progressPct: 100, bookmarked: true, notes: 'Lensmaker formula mastered' },
+      });
+      assert.equal(cfVpRes.status, 200);
+
+      const cfAsgRes = await callCf(env, 'POST', '/api/assignments', {
+        headers: { Authorization: `Bearer ${cfTLogin.token}` },
+        body: {
+          title: 'CF Optics Numericals',
+          classLevel: 'Class 12',
+          batchId: 'CF-Bio-1',
+          subject: 'Physics',
+          dueDate: '2026-12-21',
+          maxMarks: 30,
+        },
+      });
+      assert.equal(cfAsgRes.status, 201);
+      const cfAsgId = ((await cfAsgRes.json()) as { assignment: { assignmentId: string } }).assignment.assignmentId;
+
+      const cfSubRes = await callCf(env, 'POST', `/api/assignments/${cfAsgId}/submit`, {
+        headers: { Authorization: `Bearer ${cfStuLogin.token}` },
+        body: { submissionText: '1/f = (n - 1)(1/R1 - 1/R2)' },
+      });
+      assert.equal(cfSubRes.status, 201);
+      const cfSubId = ((await cfSubRes.json()) as { submission: { submissionId: string } }).submission.submissionId;
+
+      const cfGradeAsg = await callCf(env, 'POST', `/api/assignments/submissions/${cfSubId}/grade`, {
+        headers: { Authorization: `Bearer ${cfTLogin.token}` },
+        body: { marksAwarded: 28, teacherFeedback: 'Spot on derivation!' },
+      });
+      assert.equal(cfGradeAsg.status, 200);
+      const cfStuAsgList = (await (
+        await callCf(env, 'GET', '/api/assignments', {
+          headers: { Authorization: `Bearer ${cfStuLogin.token}` },
+        })
+      ).json()) as { assignments: Array<{ assignmentId: string; mySubmission?: { marksAwarded: number } }> };
+      assert.equal(
+        cfStuAsgList.assignments.find((a) => a.assignmentId === cfAsgId)?.mySubmission?.marksAwarded,
+        28
+      );
+
+      // 13. Master Upgrade Phase 6 D1 parity: 56 Virtual Labs across 4 subjects, filtering, RBAC & observations
+      const cfSimsRes = await callCf(env, 'GET', '/api/simulations', {
+        headers: { Authorization: `Bearer ${cfStuLogin.token}` },
+      });
+      assert.equal(cfSimsRes.status, 200);
+      const cfSimsJson = (await cfSimsRes.json()) as {
+        stats: { total: number; physics: number; chemistry: number; biology: number; mathematics: number };
+      };
+      assert.equal(cfSimsJson.stats.total, 56);
+      assert.equal(cfSimsJson.stats.physics, 14);
+      assert.equal(cfSimsJson.stats.chemistry, 12);
+      assert.equal(cfSimsJson.stats.biology, 17);
+      assert.equal(cfSimsJson.stats.mathematics, 13);
+
+      const cfStuCreateBlocked = await callCf(env, 'POST', '/api/simulations', {
+        headers: { Authorization: `Bearer ${cfStuLogin.token}` },
+        body: { title: 'Blocked Sim', subject: 'Mathematics', classRange: 'Class 10' },
+      });
+      assert.equal(cfStuCreateBlocked.status, 403);
+
+      const cfStaffSim = await callCf(env, 'POST', '/api/simulations', {
+        headers: { Authorization: `Bearer ${cfTLogin.token}` },
+        body: { title: 'CF Conic Section Lab', subject: 'Mathematics', classRange: 'Class 11', mode: '2D' },
+      });
+      assert.equal(cfStaffSim.status, 201);
+
+      const cfObsRes = await callCf(env, 'POST', '/api/simulations/observations', {
+        headers: { Authorization: `Bearer ${cfStuLogin.token}` },
+        body: {
+          simulationId: 'sim-mat-01',
+          observationText: 'Verified sin^2 + cos^2 = 1 across 4 quadrants.',
+          parameters: { angleDeg: 60 },
+        },
+      });
+      assert.equal(cfObsRes.status, 201);
+
+      const cfSimDetail = (await (
+        await callCf(env, 'GET', '/api/simulations/sim-mat-01', {
+          headers: { Authorization: `Bearer ${cfStuLogin.token}` },
+        })
+      ).json()) as { observations: Array<{ observationText: string }> };
+      assert.ok(cfSimDetail.observations.some((o) => o.observationText.includes('quadrants')));
+
+      // 14. Master Upgrade Phase 7 D1 parity: Scheduled Announcements, In-App Notifications, CMS & Visibility
+      const cfFutureIso = new Date(Date.now() + 7 * 86400000).toISOString();
+      const cfAnnLive = await callCf(env, 'POST', '/api/announcements', {
+        headers: { Authorization: `Bearer ${setupJson.token}` },
+        body: {
+          title: 'CF Phase 7 Science Olympiad Orientation',
+          category: 'Academic Event',
+          body: 'Live orientation for CBSE & IGCSE batches.',
+          branchId: 'all',
+          audience: 'all',
+          pinned: true,
+        },
+      });
+      assert.equal(cfAnnLive.status, 201);
+      const cfAnnLiveJson = (await cfAnnLive.json()) as { notifiedCount: number };
+      assert.ok(cfAnnLiveJson.notifiedCount >= 1);
+
+      const cfAnnFuture = await callCf(env, 'POST', '/api/announcements', {
+        headers: { Authorization: `Bearer ${setupJson.token}` },
+        body: {
+          title: 'CF Phase 7 Future Scheduled Notice',
+          category: 'Notice',
+          body: 'Hidden until scheduled timestamp.',
+          publishAt: cfFutureIso,
+        },
+      });
+      assert.equal(cfAnnFuture.status, 201);
+
+      const cfStuNotifs = (await (
+        await callCf(env, 'GET', '/api/in-app-notifications', {
+          headers: { Authorization: `Bearer ${cfStuLogin.token}` },
+        })
+      ).json()) as { notifications: Array<{ title: string }>; unreadCount: number };
+      assert.ok(cfStuNotifs.unreadCount >= 1);
+      assert.ok(cfStuNotifs.notifications.some((n) => n.title === 'CF Phase 7 Science Olympiad Orientation'));
+
+      await callCf(env, 'POST', '/api/in-app-notifications/read', {
+        headers: { Authorization: `Bearer ${cfStuLogin.token}` },
+        body: { notifIds: 'all' },
+      });
+
+      const cfCmsRes = await callCf(env, 'POST', '/api/cms/items', {
+        headers: { Authorization: `Bearer ${setupJson.token}` },
+        body: {
+          sectionType: 'faq',
+          title: 'CF Online Global Batch Schedule?',
+          body: 'Classes run across IST, GST, GMT, SGT, and EST slots.',
+        },
+      });
+      assert.equal(cfCmsRes.status, 201);
+
+      await callCf(env, 'PUT', '/api/site/visibility', {
+        headers: { Authorization: `Bearer ${setupJson.token}` },
+        body: { sections: [{ sectionKey: 'faqs', visible: true }] },
+      });
+
+      const cfPublicData = (await (await callCf(env, 'GET', '/api/public/site-data')).json()) as {
+        scheduledNotices: Array<{ title: string }>;
+        cmsItems: Array<{ title: string }>;
+      };
+      assert.ok(cfPublicData.scheduledNotices.some((n) => n.title === 'CF Phase 7 Science Olympiad Orientation'));
+      assert.ok(!cfPublicData.scheduledNotices.some((n) => n.title === 'CF Phase 7 Future Scheduled Notice'));
+      assert.ok(cfPublicData.cmsItems.some((i) => i.title === 'CF Online Global Batch Schedule?'));
     } finally {
       globalThis.fetch = origFetch;
     }
   });
 });
+

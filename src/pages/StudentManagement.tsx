@@ -1,23 +1,58 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { AdminLayout } from '../components/AdminLayout';
 import { useApp } from '../context/AppContext';
 import { IMAGES } from '../data/instituteCatalog';
 import { SafeImage } from '../components/SafeImage';
 import {
   approveAdminAdmission,
+  convertAdminEnquiryApi,
   convertEnquiryToAdmitted,
+  createBatchApi,
+  deleteAdminEnquiryApi,
+  deleteAdminStudentApi,
+  deleteBatchApi,
   dispatchWhatsAppMessage,
   rejectAdminAdmission,
+  updateAdminEnquiryApi,
   updateAdminStudent,
+  updateBatchApi,
 } from '../services/apiService';
-import { AdmissionApplicationItem, AdmissionStatus, BranchId } from '../types';
+import {
+  AdmissionApplicationItem,
+  AdmissionStatus,
+  BatchRecordItem,
+  BranchId,
+  EnquiryCrmStatus,
+  EnquiryRecordItem,
+} from '../types';
 
-type ManagementTab = 'directory' | 'admissions' | 'audit';
+type ManagementTab = 'directory' | 'enquiries' | 'admissions' | 'batches' | 'audit';
+
+const SUBJECT_OPTIONS = ['Biology', 'Physics', 'Chemistry', 'Mathematics', 'Science', 'English', 'Social Science'];
+
+const CRM_STATUSES: Array<'All' | EnquiryCrmStatus> = [
+  'All',
+  'New',
+  'New Enquiry',
+  'Contacted',
+  'Follow-up',
+  'Admission confirmed',
+  'Not interested',
+  'Rejected',
+];
+
+function sanitizePhoneForWa(phone: string): string {
+  return phone.replace(/[^\d]/g, '');
+}
 
 export const StudentManagement: React.FC = () => {
   const {
+    currentUser,
     students,
-    addStudent,
+    createStudent,
+    enquiries,
+    batches,
+    feePlans,
     admissionApplications,
     serverAuditLogs,
     refreshAdminInbox,
@@ -25,21 +60,77 @@ export const StudentManagement: React.FC = () => {
     showToast,
   } = useApp();
 
+  const isSuperAdmin = currentUser?.role === 'admin';
+  const defaultBranchId: BranchId =
+    currentUser?.role === 'branch_manager' && currentUser.branchId ? currentUser.branchId : 'sobhan';
+
   const [activeTab, setActiveTab] = useState<ManagementTab>('directory');
   const [search, setSearch] = useState('');
   const [classFilter, setClassFilter] = useState('All Classes');
   const [batchFilter, setBatchFilter] = useState('All Batches');
-  const [selectedId, setSelectedId] = useState(students[0]?.id || '');
-  const [showAddModal, setShowAddModal] = useState(false);
+  const [includeArchived, setIncludeArchived] = useState(false);
+  const [selectedId, setSelectedId] = useState('');
   const [waBusy, setWaBusy] = useState(false);
+
+  // Add student modal & one-time credential reveal
+  const [showAddModal, setShowAddModal] = useState(false);
+  const [addBusy, setAddBusy] = useState(false);
+  const [newName, setNewName] = useState('');
+  const [newGuardian, setNewGuardian] = useState('');
+  const [newPhone, setNewPhone] = useState('');
+  const [newEmail, setNewEmail] = useState('');
+  const [newBranchId, setNewBranchId] = useState<BranchId>(defaultBranchId);
+  const [newClass, setNewClass] = useState('Class 12');
+  const [newBatch, setNewBatch] = useState('Bio-A');
+  const [newBoard, setNewBoard] = useState('CBSE');
+  const [newDistrict, setNewDistrict] = useState('Darbhanga');
+  const [newState, setNewState] = useState('Bihar');
+  const [newCity, setNewCity] = useState('');
+  const [newCountry, setNewCountry] = useState('');
+  const [newSubjects, setNewSubjects] = useState<string[]>(['Biology']);
+  const [newFeePlanId, setNewFeePlanId] = useState('');
+  const [newFeeAmount, setNewFeeAmount] = useState<string>('2500');
+  const [newDiscountAmount, setNewDiscountAmount] = useState<string>('0');
+  const [newDiscountReason, setNewDiscountReason] = useState('');
+  const [newPaidAmount, setNewPaidAmount] = useState<string>('0');
+
+  const [credentialReveal, setCredentialReveal] = useState<{
+    studentId: string;
+    fullName: string;
+    temporaryPassword: string;
+    batchCapacityWarning?: string | null;
+  } | null>(null);
 
   // Admin student edit form
   const [editBranch, setEditBranch] = useState<BranchId>('sobhan');
   const [editClass, setEditClass] = useState('Class 12');
   const [editBatch, setEditBatch] = useState('Bio-A');
   const [editSession, setEditSession] = useState('2026-27');
+  const [editBoard, setEditBoard] = useState('CBSE');
+  const [editGuardian, setEditGuardian] = useState('');
+  const [editDistrict, setEditDistrict] = useState('');
+  const [editStateName, setEditStateName] = useState('');
   const [editAdmissionStatus, setEditAdmissionStatus] = useState<AdmissionStatus>('Admitted');
   const [editSaving, setEditSaving] = useState(false);
+
+  // Delete / Archive Student confirmation modal
+  const [deleteStudentTarget, setDeleteStudentTarget] = useState<{ id: string; name: string; archived?: boolean } | null>(
+    null
+  );
+  const [deleteStudentBusy, setDeleteStudentBusy] = useState(false);
+
+  // Enquiry CRM state
+  const [crmFilter, setCrmFilter] = useState<'All' | EnquiryCrmStatus>('All');
+  const [crmSearch, setCrmSearch] = useState('');
+  const [crmDrafts, setCrmDrafts] = useState<
+    Record<string, { status: string; followUpDate: string; followUpNotes: string }>
+  >({});
+  const [crmBusyId, setCrmBusyId] = useState<string | null>(null);
+  const [convertEnquiryTarget, setConvertEnquiryTarget] = useState<EnquiryRecordItem | null>(null);
+  const [convertBranchId, setConvertBranchId] = useState<BranchId>('sobhan');
+  const [convertClassId, setConvertClassId] = useState('Class 10');
+  const [convertBatchId, setConvertBatchId] = useState('Found-A');
+  const [deleteEnquiryTarget, setDeleteEnquiryTarget] = useState<EnquiryRecordItem | null>(null);
 
   // Admissions queue filter & modals
   const [admissionFilter, setAdmissionFilter] = useState<string>('All');
@@ -47,28 +138,56 @@ export const StudentManagement: React.FC = () => {
   const [rejectModalApp, setRejectModalApp] = useState<AdmissionApplicationItem | null>(null);
   const [rejectReason, setRejectReason] = useState('Document verification incomplete.');
 
-  // Add student modal state
-  const [newName, setNewName] = useState('');
-  const [newClass, setNewClass] = useState('Class 12');
-  const [newBatch, setNewBatch] = useState('Bio-A');
-  const [newBranch, setNewBranch] = useState<'Sobhan Branch' | 'Allalpatti Branch' | 'Global Online'>('Sobhan Branch');
-  const [newGuardian, setNewGuardian] = useState('');
-  const [newPhone, setNewPhone] = useState('');
+  // Batches & Capacity state
+  const [batchModal, setBatchModal] = useState<{
+    mode: 'create' | 'edit';
+    batchId?: string;
+    name: string;
+    branchId: BranchId;
+    classLevel: string;
+    board: string;
+    subjects: string[];
+    teacherName: string;
+    scheduleSummary: string;
+    capacity: string;
+    published: boolean;
+  } | null>(null);
+  const [batchSaving, setBatchSaving] = useState(false);
+  const [deleteBatchTarget, setDeleteBatchTarget] = useState<BatchRecordItem | null>(null);
 
-  const filtered = students.filter((s) => {
+  const distinctBatches = useMemo(() => {
+    const names = new Set<string>(['Bio-A', 'Bio-B', 'Found-A', 'IGCSE-Global', 'Pending Batch']);
+    batches.forEach((b) => names.add(b.name));
+    students.forEach((s) => s.batch && names.add(s.batch));
+    return Array.from(names);
+  }, [batches, students]);
+
+  const distinctClasses = useMemo(() => {
+    const cls = new Set<string>(['Class 12', 'Class 11', 'Class 10', 'Class 9', 'Class 8', 'IGCSE 10']);
+    students.forEach((s) => s.classLevel && cls.add(s.classLevel));
+    batches.forEach((b) => b.classLevel && cls.add(b.classLevel));
+    return Array.from(cls);
+  }, [batches, students]);
+
+  const filteredStudents = students.filter((s) => {
+    const q = search.trim().toLowerCase();
     const matchSearch =
-      s.name.toLowerCase().includes(search.toLowerCase()) ||
-      s.rollNo.toLowerCase().includes(search.toLowerCase()) ||
-      s.guardian.toLowerCase().includes(search.toLowerCase());
+      !q ||
+      s.name.toLowerCase().includes(q) ||
+      s.rollNo.toLowerCase().includes(q) ||
+      s.guardian.toLowerCase().includes(q) ||
+      (s.phone || '').toLowerCase().includes(q) ||
+      (s.district || '').toLowerCase().includes(q);
     const matchClass = classFilter === 'All Classes' || s.classLevel === classFilter;
     const matchBatch = batchFilter === 'All Batches' || s.batch === batchFilter;
     return matchSearch && matchClass && matchBatch;
   });
 
-  const selectedStudent = students.find((s) => s.id === selectedId) || filtered[0] || students[0];
+  const selectedStudent = students.find((s) => s.id === selectedId) || filteredStudents[0] || students[0];
 
   useEffect(() => {
     if (!selectedStudent) return;
+    setSelectedId(selectedStudent.id);
     setEditBranch(
       selectedStudent.branchId ||
         (selectedStudent.branch === 'Allalpatti Branch'
@@ -80,44 +199,76 @@ export const StudentManagement: React.FC = () => {
     setEditClass(selectedStudent.classLevel || 'Class 12');
     setEditBatch(selectedStudent.batch || 'Bio-A');
     setEditSession(selectedStudent.academicSession || '2026-27');
+    setEditBoard(selectedStudent.board || 'CBSE');
+    setEditGuardian(selectedStudent.guardian || '');
+    setEditDistrict(selectedStudent.district || '');
+    setEditStateName(selectedStudent.state || '');
     setEditAdmissionStatus(selectedStudent.admissionStatus || 'Admitted');
   }, [selectedStudent?.id]);
 
-  const handleAddStudent = (e: React.FormEvent) => {
+  const handleToggleIncludeArchived = async (next: boolean) => {
+    setIncludeArchived(next);
+    await refreshAdminInbox({ includeArchivedStudents: next, includeArchivedBatches: next });
+  };
+
+  const handleSelectFeePlan = (planId: string) => {
+    setNewFeePlanId(planId);
+    const found = feePlans.find((p) => p.planId === planId);
+    if (found) {
+      setNewFeeAmount(String(found.amount));
+    }
+  };
+
+  const handleAddStudentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newName.trim() || !newGuardian.trim()) {
-      showToast('Enter student name and guardian name.');
+    if (!newName.trim() || (!newPhone.trim() && !newEmail.trim())) {
+      showToast('Enter student name and either mobile number or email.');
       return;
     }
-    const id = `ERI-2026-${1050 + students.length}`;
-    addStudent({
-      id,
-      rollNo: id,
-      name: newName.trim(),
-      classLevel: newClass,
-      batch: newBatch,
-      branch: newBranch,
-      branchId:
-        newBranch === 'Allalpatti Branch' ? 'allalpatti' : newBranch === 'Global Online' ? 'online-global' : 'sobhan',
-      guardian: newGuardian.trim(),
-      phone: newPhone.trim() || '+91 98352 00100',
-      attendance: '100.0%',
-      feeStatus: 'Paid',
-      feeAmount: 2500,
-      feePaid: 2500,
-      feeDue: 0,
-      paymentMethod: 'UPI',
-      lastPaidDate: 'Today',
-      receiptNo: `#ERI-2026-${8850 + students.length}`,
-      admissionStatus: 'Admitted',
-      accountStatus: 'active',
-    });
-    setSelectedId(id);
-    setShowAddModal(false);
-    setNewName('');
-    setNewGuardian('');
-    setNewPhone('');
-    showToast(`Enrolled ${newName.trim()} (${id}).`);
+    setAddBusy(true);
+    try {
+      const isOnline = newBranchId === 'online-global';
+      const res = await createStudent({
+        fullName: newName.trim(),
+        guardianName: newGuardian.trim() || 'Parent / Guardian',
+        phoneNumber: newPhone.trim() || undefined,
+        email: newEmail.trim() || undefined,
+        branchId: newBranchId,
+        classId: newClass,
+        batchId: newBatch,
+        board: newBoard,
+        district: isOnline ? undefined : newDistrict.trim() || undefined,
+        state: isOnline ? undefined : newState.trim() || undefined,
+        city: isOnline ? newCity.trim() || undefined : undefined,
+        country: isOnline ? newCountry.trim() || undefined : undefined,
+        subjects: newSubjects,
+        feePlanId: newFeePlanId || undefined,
+        feeAmount: Number(newFeeAmount || 0),
+        discountAmount: Number(newDiscountAmount || 0),
+        discountReason: newDiscountReason.trim() || undefined,
+        paidAmount: Number(newPaidAmount || 0),
+      });
+      setSelectedId(res.studentId);
+      setShowAddModal(false);
+      setCredentialReveal({
+        studentId: res.studentId,
+        fullName: newName.trim(),
+        temporaryPassword: res.temporaryPassword,
+        batchCapacityWarning: res.batchCapacityWarning,
+      });
+      setNewName('');
+      setNewGuardian('');
+      setNewPhone('');
+      setNewEmail('');
+      setNewDiscountAmount('0');
+      setNewDiscountReason('');
+      setNewPaidAmount('0');
+      showToast(`Enrolled ${res.studentId}.`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to create student.');
+    } finally {
+      setAddBusy(false);
+    }
   };
 
   const handleAdminSaveStudent = async (suspendOverride?: 'active' | 'suspended') => {
@@ -134,16 +285,24 @@ export const StudentManagement: React.FC = () => {
           ? 'Admitted'
           : editAdmissionStatus;
 
-      await updateAdminStudent(selectedStudent.id, {
+      const res = await updateAdminStudent(selectedStudent.id, {
         branchId: editBranch,
         classId: editClass,
         batchId: editBatch,
         academicSession: editSession,
+        board: editBoard,
+        guardianName: editGuardian.trim() || undefined,
+        district: editDistrict.trim() || undefined,
+        state: editStateName.trim() || undefined,
         admissionStatus: targetAdmissionStatus,
         accountStatus: targetAccountStatus,
       });
-      await refreshAdminInbox();
-      showToast(`Updated ${selectedStudent.name} (${selectedStudent.id}) and wrote audit log.`);
+      await refreshAdminInbox({ includeArchivedStudents: includeArchived, includeArchivedBatches: includeArchived });
+      showToast(
+        res.batchCapacityWarning
+          ? `Saved ${selectedStudent.name}. Notice: ${res.batchCapacityWarning}`
+          : `Updated ${selectedStudent.name} (${selectedStudent.id}).`
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to update student on server.');
     } finally {
@@ -151,6 +310,103 @@ export const StudentManagement: React.FC = () => {
     }
   };
 
+  const handleConfirmDeleteStudent = async (hardDelete: boolean) => {
+    if (!deleteStudentTarget) return;
+    setDeleteStudentBusy(true);
+    try {
+      await deleteAdminStudentApi(deleteStudentTarget.id, hardDelete);
+      showToast(
+        hardDelete
+          ? `Permanently deleted ${deleteStudentTarget.name}.`
+          : `Archived ${deleteStudentTarget.name} and revoked active sessions.`
+      );
+      setDeleteStudentTarget(null);
+      await refreshAdminInbox({ includeArchivedStudents: includeArchived, includeArchivedBatches: includeArchived });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to remove student.');
+    } finally {
+      setDeleteStudentBusy(false);
+    }
+  };
+
+  // CRM Helpers
+  const filteredEnquiries = enquiries.filter((enq) => {
+    const matchStatus = crmFilter === 'All' || enq.admissionStatus === crmFilter;
+    const q = crmSearch.trim().toLowerCase();
+    const matchSearch =
+      !q ||
+      enq.studentName.toLowerCase().includes(q) ||
+      (enq.guardianName || '').toLowerCase().includes(q) ||
+      enq.phone.toLowerCase().includes(q) ||
+      enq.program.toLowerCase().includes(q);
+    return matchStatus && matchSearch;
+  });
+
+  const getCrmDraft = (enq: EnquiryRecordItem) =>
+    crmDrafts[enq.enquiryId] || {
+      status: enq.admissionStatus || 'New',
+      followUpDate: enq.followUpDate || '',
+      followUpNotes: enq.followUpNotes || '',
+    };
+
+  const handleSaveCrmEnquiry = async (enq: EnquiryRecordItem) => {
+    const draft = getCrmDraft(enq);
+    setCrmBusyId(enq.enquiryId);
+    try {
+      await updateAdminEnquiryApi(enq.enquiryId, {
+        admissionStatus: draft.status,
+        followUpDate: draft.followUpDate || null,
+        followUpNotes: draft.followUpNotes || null,
+      });
+      await refreshAdminInbox({ includeArchivedStudents: includeArchived, includeArchivedBatches: includeArchived });
+      showToast(`Saved CRM follow-up for ${enq.studentName}.`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to update enquiry.');
+    } finally {
+      setCrmBusyId(null);
+    }
+  };
+
+  const handleConfirmConvertEnquiry = async () => {
+    if (!convertEnquiryTarget) return;
+    setCrmBusyId(convertEnquiryTarget.enquiryId);
+    try {
+      const res = await convertAdminEnquiryApi(convertEnquiryTarget.enquiryId, {
+        branchId: convertBranchId,
+        classId: convertClassId,
+        batchId: convertBatchId,
+        board: convertEnquiryTarget.board || undefined,
+      });
+      setConvertEnquiryTarget(null);
+      await refreshAdminInbox({ includeArchivedStudents: includeArchived, includeArchivedBatches: includeArchived });
+      showToast(
+        res.batchCapacityWarning
+          ? `Converted to ${res.studentId}. Warning: ${res.batchCapacityWarning}`
+          : `Converted enquiry → Admitted student (${res.studentId}).`
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Conversion failed.');
+    } finally {
+      setCrmBusyId(null);
+    }
+  };
+
+  const handleConfirmDeleteEnquiry = async () => {
+    if (!deleteEnquiryTarget) return;
+    setCrmBusyId(deleteEnquiryTarget.enquiryId);
+    try {
+      await deleteAdminEnquiryApi(deleteEnquiryTarget.enquiryId);
+      setDeleteEnquiryTarget(null);
+      await refreshAdminInbox({ includeArchivedStudents: includeArchived, includeArchivedBatches: includeArchived });
+      showToast(`Deleted enquiry ${deleteEnquiryTarget.enquiryId}.`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to delete enquiry.');
+    } finally {
+      setCrmBusyId(null);
+    }
+  };
+
+  // Admissions Queue handlers
   const filteredAdmissions = admissionApplications.filter(
     (app) => admissionFilter === 'All' || app.admission_status === admissionFilter
   );
@@ -175,7 +431,7 @@ export const StudentManagement: React.FC = () => {
         });
         showToast(`Approved admission for ${app.full_name} (${res.studentId}).`);
       }
-      await refreshAdminInbox();
+      await refreshAdminInbox({ includeArchivedStudents: includeArchived, includeArchivedBatches: includeArchived });
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Approval failed.');
     } finally {
@@ -190,7 +446,7 @@ export const StudentManagement: React.FC = () => {
       await rejectAdminAdmission(rejectModalApp.application_id, rejectReason.trim() || 'Rejected by administrator');
       showToast(`Rejected application for ${rejectModalApp.full_name}.`);
       setRejectModalApp(null);
-      await refreshAdminInbox();
+      await refreshAdminInbox({ includeArchivedStudents: includeArchived, includeArchivedBatches: includeArchived });
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Rejection failed.');
     } finally {
@@ -198,10 +454,70 @@ export const StudentManagement: React.FC = () => {
     }
   };
 
+  // Batch CRUD handlers
+  const handleSaveBatch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!batchModal) return;
+    if (!batchModal.name.trim()) {
+      showToast('Batch name is required.');
+      return;
+    }
+    setBatchSaving(true);
+    try {
+      if (batchModal.mode === 'create') {
+        await createBatchApi({
+          name: batchModal.name.trim(),
+          branchId: batchModal.branchId,
+          classLevel: batchModal.classLevel.trim() || 'Class 10',
+          board: batchModal.board.trim() || 'CBSE',
+          subjects: batchModal.subjects,
+          teacherName: batchModal.teacherName.trim() || null,
+          scheduleSummary: batchModal.scheduleSummary.trim(),
+          capacity: Math.max(1, Number(batchModal.capacity || 40)),
+          published: batchModal.published,
+        });
+        showToast(`Created batch ${batchModal.name.trim()}.`);
+      } else if (batchModal.batchId) {
+        await updateBatchApi(batchModal.batchId, {
+          name: batchModal.name.trim(),
+          classLevel: batchModal.classLevel.trim() || 'Class 10',
+          board: batchModal.board.trim() || 'CBSE',
+          subjects: batchModal.subjects,
+          teacherName: batchModal.teacherName.trim() || null,
+          scheduleSummary: batchModal.scheduleSummary.trim(),
+          capacity: Math.max(1, Number(batchModal.capacity || 40)),
+          published: batchModal.published,
+        });
+        showToast(`Updated batch ${batchModal.name.trim()}.`);
+      }
+      setBatchModal(null);
+      await refreshAdminInbox({ includeArchivedStudents: includeArchived, includeArchivedBatches: includeArchived });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to save batch.');
+    } finally {
+      setBatchSaving(false);
+    }
+  };
+
+  const handleConfirmDeleteBatch = async (hardDelete: boolean) => {
+    if (!deleteBatchTarget) return;
+    setBatchSaving(true);
+    try {
+      await deleteBatchApi(deleteBatchTarget.batchId, hardDelete);
+      setDeleteBatchTarget(null);
+      await refreshAdminInbox({ includeArchivedStudents: includeArchived, includeArchivedBatches: includeArchived });
+      showToast(hardDelete ? `Permanently deleted ${deleteBatchTarget.name}.` : `Archived ${deleteBatchTarget.name}.`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to delete batch.');
+    } finally {
+      setBatchSaving(false);
+    }
+  };
+
   return (
     <AdminLayout
-      title="Student & Admission Management"
-      subtitle="Directory, admission approvals, batch assignments & audit logs"
+      title="Student, Enquiry CRM & Batch Management"
+      subtitle="Full student lifecycle, enquiry pipeline, batch capacity & audit trail"
     >
       {/* Top Section Tabs */}
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -209,7 +525,9 @@ export const StudentManagement: React.FC = () => {
           {(
             [
               { id: 'directory', label: `Enrolled Directory (${students.length})` },
+              { id: 'enquiries', label: `Enquiry CRM (${enquiries.length})` },
               { id: 'admissions', label: `Admission Queue (${admissionApplications.length})` },
+              { id: 'batches', label: `Batches & Capacity (${batches.length})` },
               { id: 'audit', label: `Audit Trail (${serverAuditLogs.length})` },
             ] as { id: ManagementTab; label: string }[]
           ).map((t) => (
@@ -217,7 +535,7 @@ export const StudentManagement: React.FC = () => {
               key={t.id}
               type="button"
               onClick={() => setActiveTab(t.id)}
-              className={`px-4 min-h-[40px] rounded-lg font-label text-xs font-semibold cursor-pointer ${
+              className={`px-3.5 min-h-[40px] rounded-lg font-label text-xs font-semibold cursor-pointer ${
                 activeTab === t.id
                   ? 'bg-light-primary text-light-on-primary shadow-xs'
                   : 'bg-light-surface-container-lowest border border-light-outline-variant text-light-primary hover:bg-light-surface-container'
@@ -228,14 +546,48 @@ export const StudentManagement: React.FC = () => {
           ))}
         </div>
 
-        <button
-          type="button"
-          onClick={() => setShowAddModal(true)}
-          className="px-4 min-h-[40px] rounded-lg bg-light-primary text-light-on-primary font-label text-xs font-semibold hover:bg-light-secondary inline-flex items-center gap-1.5 cursor-pointer"
-        >
-          <span className="material-symbols-outlined text-base">person_add</span>
-          <span>Add Student</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="inline-flex items-center gap-1.5 px-3 min-h-[40px] rounded-lg bg-light-surface-container-lowest border border-light-outline-variant text-xs font-semibold cursor-pointer">
+            <input
+              type="checkbox"
+              checked={includeArchived}
+              onChange={(e) => void handleToggleIncludeArchived(e.target.checked)}
+            />
+            <span>Show Archived</span>
+          </label>
+          {activeTab === 'batches' ? (
+            <button
+              type="button"
+              onClick={() =>
+                setBatchModal({
+                  mode: 'create',
+                  name: '',
+                  branchId: defaultBranchId,
+                  classLevel: 'Class 10',
+                  board: 'CBSE',
+                  subjects: ['Science', 'Mathematics'],
+                  teacherName: '',
+                  scheduleSummary: 'Mon–Sat • 4:00 PM',
+                  capacity: '40',
+                  published: true,
+                })
+              }
+              className="px-4 min-h-[40px] rounded-lg bg-light-primary text-light-on-primary font-label text-xs font-semibold hover:bg-light-secondary inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-base">add_box</span>
+              <span>Create Batch</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setShowAddModal(true)}
+              className="px-4 min-h-[40px] rounded-lg bg-light-primary text-light-on-primary font-label text-xs font-semibold hover:bg-light-secondary inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-base">person_add</span>
+              <span>Add Student</span>
+            </button>
+          )}
+        </div>
       </div>
 
       {/* ================================================================
@@ -248,7 +600,7 @@ export const StudentManagement: React.FC = () => {
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search by scholar name, roll no, or guardian..."
+              placeholder="Search by student name, roll no, guardian, phone, district..."
               className="min-h-[44px] px-3.5 rounded-lg border border-light-outline-variant bg-light-surface text-xs min-w-52 flex-1 max-w-sm"
             />
             <select
@@ -257,11 +609,11 @@ export const StudentManagement: React.FC = () => {
               className="min-h-[44px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-xs font-semibold"
             >
               <option>All Classes</option>
-              <option>Class 12</option>
-              <option>Class 11</option>
-              <option>Class 10</option>
-              <option>IGCSE 10</option>
-              <option>IGCSE Grade 10</option>
+              {distinctClasses.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
             </select>
             <select
               value={batchFilter}
@@ -269,67 +621,96 @@ export const StudentManagement: React.FC = () => {
               className="min-h-[44px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-xs font-semibold"
             >
               <option>All Batches</option>
-              <option>Bio-A</option>
-              <option>Bio-B</option>
-              <option>Found-A</option>
-              <option>IGCSE-Global</option>
-              <option>Pending Batch</option>
+              {distinctBatches.map((b) => (
+                <option key={b} value={b}>
+                  {b}
+                </option>
+              ))}
             </select>
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             <section className="lg:col-span-8 rounded-xl bg-light-surface-container-lowest border border-light-outline-variant/60 p-4 sm:p-5 overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-light-outline-variant/60 text-light-on-surface-variant">
-                    <th className="py-2.5 pr-3">ID / Roll No</th>
-                    <th className="py-2.5 pr-3">Student Name</th>
-                    <th className="py-2.5 pr-3">Class / Batch</th>
-                    <th className="py-2.5 pr-3">Branch</th>
-                    <th className="py-2.5 pr-3">Admission</th>
-                    <th className="py-2.5">Fee</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-light-outline-variant/40">
-                  {filtered.map((s) => {
-                    const active = selectedStudent?.id === s.id;
-                    return (
-                      <tr
-                        key={s.id}
-                        onClick={() => setSelectedId(s.id)}
-                        className={`cursor-pointer transition-colors ${
-                          active ? 'bg-light-primary-container/35' : 'hover:bg-light-surface-container-low'
-                        }`}
-                      >
-                        <td className="py-3 pr-3 font-mono text-[11px] text-light-secondary font-semibold">{s.rollNo}</td>
-                        <td className="py-3 pr-3 font-bold text-light-primary">{s.name}</td>
-                        <td className="py-3 pr-3">
-                          {s.classLevel} • {s.batch}
-                        </td>
-                        <td className="py-3 pr-3 text-light-on-surface-variant">{s.branch}</td>
-                        <td className="py-3 pr-3">
-                          <span className="px-2 py-0.5 rounded-full bg-light-surface-container font-label text-[10px] font-semibold text-light-primary">
-                            {s.admissionStatus || 'Admitted'}
-                          </span>
-                        </td>
-                        <td className="py-3">
-                          <span
-                            className={`px-2 py-0.5 rounded-full font-label text-[10px] font-semibold ${
-                              s.feeStatus === 'Paid'
-                                ? 'bg-success-container text-on-success-container'
-                                : s.feeStatus === 'Partial'
-                                ? 'bg-warning-container text-on-warning-container'
-                                : 'bg-light-error-container text-light-on-error-container'
-                            }`}
-                          >
-                            {s.feeStatus}
-                          </span>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+              {filteredStudents.length === 0 ? (
+                <div className="py-10 text-center space-y-2">
+                  <p className="text-sm font-bold text-light-primary">No students match your filters.</p>
+                  <p className="text-xs text-light-on-surface-variant">
+                    Use <strong>Add Student</strong> or convert an Enquiry / Admission Application to enroll students.
+                  </p>
+                </div>
+              ) : (
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-light-outline-variant/60 text-light-on-surface-variant">
+                      <th className="py-2.5 pr-3">ID / Roll No</th>
+                      <th className="py-2.5 pr-3">Student Name</th>
+                      <th className="py-2.5 pr-3">Class / Batch</th>
+                      <th className="py-2.5 pr-3">Branch &amp; Board</th>
+                      <th className="py-2.5 pr-3">Admission</th>
+                      <th className="py-2.5">Fee</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-light-outline-variant/40">
+                    {filteredStudents.map((s) => {
+                      const active = selectedStudent?.id === s.id;
+                      return (
+                        <tr
+                          key={s.id}
+                          onClick={() => setSelectedId(s.id)}
+                          className={`cursor-pointer transition-colors ${
+                            active ? 'bg-light-primary-container/35' : 'hover:bg-light-surface-container-low'
+                          }`}
+                        >
+                          <td className="py-3 pr-3 font-mono text-[11px] text-light-secondary font-semibold">
+                            {s.rollNo}
+                          </td>
+                          <td className="py-3 pr-3">
+                            <p className="font-bold text-light-primary">
+                              {s.name}
+                              {s.archived && (
+                                <span className="ml-1.5 px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 text-[10px]">
+                                  Archived
+                                </span>
+                              )}
+                            </p>
+                            <p className="text-[11px] text-light-on-surface-variant">{s.phone || s.email || s.guardian}</p>
+                          </td>
+                          <td className="py-3 pr-3">
+                            {s.classLevel} • {s.batch}
+                          </td>
+                          <td className="py-3 pr-3 text-light-on-surface-variant">
+                            <p>{s.branch}</p>
+                            <p className="text-[10px]">{s.board || s.curriculum?.toUpperCase() || 'CBSE'}</p>
+                          </td>
+                          <td className="py-3 pr-3">
+                            <span className="px-2 py-0.5 rounded-full bg-light-surface-container font-label text-[10px] font-semibold text-light-primary">
+                              {s.admissionStatus || 'Admitted'}
+                            </span>
+                          </td>
+                          <td className="py-3">
+                            <span
+                              className={`px-2 py-0.5 rounded-full font-label text-[10px] font-semibold ${
+                                s.feeStatus === 'Paid'
+                                  ? 'bg-success-container text-on-success-container'
+                                  : s.feeStatus === 'Partial'
+                                  ? 'bg-warning-container text-on-warning-container'
+                                  : 'bg-light-error-container text-light-on-error-container'
+                              }`}
+                            >
+                              {s.feeStatus}
+                            </span>
+                            {s.feeDue > 0 && (
+                              <span className="block font-mono text-[10px] text-light-error mt-0.5">
+                                Due ₹{s.feeDue.toLocaleString('en-IN')}
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
             </section>
 
             {/* Right Detail & Admin Edit Panel */}
@@ -355,8 +736,18 @@ export const StudentManagement: React.FC = () => {
 
                 <div className="space-y-2 text-xs">
                   <div className="flex justify-between gap-2">
-                    <span className="text-light-on-surface-variant">Branch Campus</span>
-                    <span className="font-semibold text-light-primary">{selectedStudent.branch}</span>
+                    <span className="text-light-on-surface-variant">Branch &amp; Board</span>
+                    <span className="font-semibold text-light-primary">
+                      {selectedStudent.branch} ({selectedStudent.board || 'CBSE'})
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-light-on-surface-variant">Location</span>
+                    <span className="font-semibold text-light-primary text-right">
+                      {selectedStudent.city || selectedStudent.country
+                        ? [selectedStudent.city, selectedStudent.country].filter(Boolean).join(', ')
+                        : [selectedStudent.district, selectedStudent.state].filter(Boolean).join(', ') || 'Darbhanga, Bihar'}
+                    </span>
                   </div>
                   <div className="flex justify-between gap-2">
                     <span className="text-light-on-surface-variant">Parent / Guardian</span>
@@ -366,10 +757,22 @@ export const StudentManagement: React.FC = () => {
                     <span className="text-light-on-surface-variant">Contact</span>
                     <span className="font-mono text-light-primary">{selectedStudent.phone || selectedStudent.email}</span>
                   </div>
-                  <div className="flex justify-between gap-2">
+                  {selectedStudent.subjects && selectedStudent.subjects.length > 0 && (
+                    <div className="flex flex-wrap gap-1 pt-1">
+                      {selectedStudent.subjects.map((sub) => (
+                        <span
+                          key={sub}
+                          className="px-2 py-0.5 rounded bg-light-surface-container text-[10px] font-semibold text-light-primary"
+                        >
+                          {sub}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <div className="flex justify-between gap-2 pt-1 border-t border-light-outline-variant/40">
                     <span className="text-light-on-surface-variant">Fee Balance Due</span>
                     <span className="font-mono font-bold text-light-primary">
-                      ₹{selectedStudent.feeDue.toLocaleString('en-IN')}
+                      ₹{selectedStudent.feeDue.toLocaleString('en-IN')} / ₹{selectedStudent.feeAmount.toLocaleString('en-IN')}
                     </span>
                   </div>
                 </div>
@@ -377,15 +780,16 @@ export const StudentManagement: React.FC = () => {
                 {/* Admin Assignment & Status Controls */}
                 <div className="pt-3 border-t border-light-outline-variant/50 space-y-2.5 text-xs">
                   <p className="font-label text-[11px] font-bold text-light-primary uppercase tracking-wider">
-                    Admin Assignment &amp; Account Control
+                    Assignment &amp; Account Control
                   </p>
                   <div className="grid grid-cols-2 gap-2">
                     <div>
                       <label className="block font-semibold mb-1">Branch</label>
                       <select
                         value={editBranch}
+                        disabled={!isSuperAdmin}
                         onChange={(e) => setEditBranch(e.target.value as BranchId)}
-                        className="w-full min-h-[40px] px-2 rounded-lg border border-light-outline-variant bg-light-surface"
+                        className="w-full min-h-[40px] px-2 rounded-lg border border-light-outline-variant bg-light-surface disabled:opacity-70"
                       >
                         <option value="sobhan">Sobhan HQ</option>
                         <option value="allalpatti">Allalpatti</option>
@@ -416,21 +820,50 @@ export const StudentManagement: React.FC = () => {
                     </div>
                     <div>
                       <label className="block font-semibold mb-1">Batch</label>
+                      <select
+                        value={distinctBatches.includes(editBatch) ? editBatch : '__custom__'}
+                        onChange={(e) => {
+                          if (e.target.value !== '__custom__') setEditBatch(e.target.value);
+                        }}
+                        className="w-full min-h-[40px] px-2 rounded-lg border border-light-outline-variant bg-light-surface"
+                      >
+                        {distinctBatches.map((b) => {
+                          const info = batches.find((x) => x.name === b && x.branchId === editBranch);
+                          return (
+                            <option key={b} value={b}>
+                              {info ? `${b} (${info.enrolledCount}/${info.capacity})` : b}
+                            </option>
+                          );
+                        })}
+                        {!distinctBatches.includes(editBatch) && <option value="__custom__">{editBatch}</option>}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-semibold mb-1">Board</label>
                       <input
                         type="text"
-                        value={editBatch}
-                        onChange={(e) => setEditBatch(e.target.value)}
+                        value={editBoard}
+                        onChange={(e) => setEditBoard(e.target.value)}
+                        className="w-full min-h-[40px] px-2.5 rounded-lg border border-light-outline-variant bg-light-surface"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold mb-1">Academic Session</label>
+                      <input
+                        type="text"
+                        value={editSession}
+                        onChange={(e) => setEditSession(e.target.value)}
                         className="w-full min-h-[40px] px-2.5 rounded-lg border border-light-outline-variant bg-light-surface"
                       />
                     </div>
                   </div>
                   <div>
-                    <label className="block font-semibold mb-1">Academic Session</label>
+                    <label className="block font-semibold mb-1">Guardian Name</label>
                     <input
                       type="text"
-                      value={editSession}
-                      onChange={(e) => setEditSession(e.target.value)}
-                      className="w-full min-h-[40px] px-2.5 rounded-lg border border-light-outline-variant bg-light-surface"
+                      value={editGuardian}
+                      onChange={(e) => setEditGuardian(e.target.value)}
+                      className="w-full min-h-[38px] px-2.5 rounded-lg border border-light-outline-variant bg-light-surface"
                     />
                   </div>
                   <div className="grid grid-cols-2 gap-2">
@@ -450,11 +883,24 @@ export const StudentManagement: React.FC = () => {
                           selectedStudent.accountStatus === 'suspended' ? 'active' : 'suspended'
                         )
                       }
-                      className="min-h-[40px] rounded-lg border border-light-error/50 text-light-error font-label font-semibold hover:bg-light-error-container/40 cursor-pointer disabled:opacity-60"
+                      className="min-h-[40px] rounded-lg border border-amber-500/60 text-amber-800 font-label font-semibold hover:bg-amber-50 cursor-pointer disabled:opacity-60"
                     >
                       {selectedStudent.accountStatus === 'suspended' ? 'Reactivate' : 'Deactivate'}
                     </button>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDeleteStudentTarget({
+                        id: selectedStudent.id,
+                        name: selectedStudent.name,
+                        archived: selectedStudent.archived,
+                      })
+                    }
+                    className="w-full min-h-[38px] rounded-lg border border-light-error/50 text-light-error font-label font-semibold hover:bg-light-error-container/30 cursor-pointer"
+                  >
+                    Archive / Delete Student
+                  </button>
                 </div>
 
                 <div className="pt-2 flex flex-col gap-2">
@@ -467,13 +913,13 @@ export const StudentManagement: React.FC = () => {
                   </button>
                   <button
                     type="button"
-                    disabled={waBusy}
+                    disabled={waBusy || !selectedStudent.phone}
                     onClick={async () => {
                       setWaBusy(true);
                       try {
                         await dispatchWhatsAppMessage({
                           toPhone: selectedStudent.phone,
-                          message: `Education Revolution Institute Update for ${selectedStudent.name} (${selectedStudent.rollNo}): Attendance ${selectedStudent.attendance}, Fee status ${selectedStudent.feeStatus}.`,
+                          message: `Education Revolution Institute Update for ${selectedStudent.name} (${selectedStudent.rollNo}): Fee status ${selectedStudent.feeStatus}, Balance due ₹${selectedStudent.feeDue}.`,
                         });
                         showToast(`WhatsApp update sent to ${selectedStudent.guardian} (${selectedStudent.phone}).`);
                       } catch (err) {
@@ -494,13 +940,216 @@ export const StudentManagement: React.FC = () => {
       )}
 
       {/* ================================================================
-          TAB 2: ADMISSION APPLICATIONS QUEUE (MODULE 6)
+          TAB 2: ENQUIRY CRM PIPELINE
+          ================================================================ */}
+      {activeTab === 'enquiries' && (
+        <section className="rounded-xl bg-light-surface-container-lowest border border-light-outline-variant/60 p-4 sm:p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="font-title text-base font-bold text-light-primary">Enquiry &amp; Lead CRM</h2>
+              <p className="text-xs text-light-on-surface-variant">
+                Track follow-up dates, counselling notes, duplicate leads, and convert enquiries into enrolled students.
+              </p>
+            </div>
+            <input
+              type="text"
+              value={crmSearch}
+              onChange={(e) => setCrmSearch(e.target.value)}
+              placeholder="Search name, phone, program..."
+              className="min-h-[40px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-xs min-w-52"
+            />
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            {CRM_STATUSES.map((st) => (
+              <button
+                key={st}
+                type="button"
+                onClick={() => setCrmFilter(st)}
+                className={`px-3 min-h-[34px] rounded-full font-label text-xs font-semibold cursor-pointer ${
+                  crmFilter === st
+                    ? 'bg-light-primary text-light-on-primary'
+                    : 'bg-light-surface-container text-light-on-surface-variant'
+                }`}
+              >
+                {st}
+              </button>
+            ))}
+          </div>
+
+          {filteredEnquiries.length === 0 ? (
+            <p className="text-xs text-light-on-surface-variant py-8 text-center">
+              No enquiries found for this filter.
+            </p>
+          ) : (
+            <div className="space-y-3">
+              {filteredEnquiries.map((enq) => {
+                const draft = getCrmDraft(enq);
+                const busy = crmBusyId === enq.enquiryId;
+                const locationText =
+                  enq.city || enq.country
+                    ? [enq.city, enq.country].filter(Boolean).join(', ')
+                    : [enq.district, enq.state].filter(Boolean).join(', ');
+                return (
+                  <article
+                    key={enq.enquiryId}
+                    className="rounded-xl border border-light-outline-variant/70 bg-light-surface p-4 space-y-3 text-xs"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="font-title text-sm font-bold text-light-primary">{enq.studentName}</h3>
+                          <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-light-surface-container text-light-secondary">
+                            {enq.enquiryId}
+                          </span>
+                          {enq.duplicateDetected && (
+                            <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 font-bold text-[10px]">
+                              Duplicate Contact Lead
+                            </span>
+                          )}
+                          {enq.convertedStudentId && (
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold text-[10px]">
+                              Converted → {enq.convertedStudentId}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-light-on-surface-variant">
+                          <strong>{enq.program}</strong> • {enq.board || 'CBSE'} • {enq.branchName} ({enq.studyMode})
+                        </p>
+                        <p className="text-[11px] text-light-on-surface-variant">
+                          Phone: <span className="font-mono font-semibold text-light-primary">{enq.phone}</span>
+                          {enq.guardianName ? ` • Guardian: ${enq.guardianName}` : ''}
+                          {locationText ? ` • Location: ${locationText}` : ''}
+                        </p>
+                        {enq.subjects.length > 0 && (
+                          <div className="flex flex-wrap gap-1 pt-0.5">
+                            {enq.subjects.map((sub) => (
+                              <span
+                                key={sub}
+                                className="px-2 py-0.5 rounded bg-white border border-light-outline-variant/60 text-[10px] font-semibold"
+                              >
+                                {sub}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {enq.message && <p className="italic text-[11px] text-slate-600">“{enq.message}”</p>}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <a
+                          href={`tel:${enq.phone.replace(/[^\d+]/g, '')}`}
+                          className="px-2.5 min-h-[34px] rounded-lg border border-light-outline-variant bg-white text-light-primary font-semibold inline-flex items-center gap-1 hover:bg-light-surface-container"
+                        >
+                          <span className="material-symbols-outlined text-sm">call</span>
+                          <span>Call</span>
+                        </a>
+                        <a
+                          href={`https://wa.me/${sanitizePhoneForWa(enq.phone)}?text=${encodeURIComponent(
+                            `Hello ${enq.studentName}, greetings from Education Revolution Institute (${enq.branchName}) regarding your enquiry for ${enq.program}.`
+                          )}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="px-2.5 min-h-[34px] rounded-lg bg-emerald-700 text-white font-semibold inline-flex items-center gap-1 hover:bg-emerald-800"
+                        >
+                          <span className="material-symbols-outlined text-sm">chat</span>
+                          <span>WhatsApp</span>
+                        </a>
+                        {!enq.convertedStudentId && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => {
+                              setConvertEnquiryTarget(enq);
+                              setConvertBranchId(enq.branchId || 'sobhan');
+                              setConvertClassId(enq.program.includes('12') ? 'Class 12' : 'Class 10');
+                              setConvertBatchId(enq.branchId === 'online-global' ? 'IGCSE-Global' : 'Found-A');
+                            }}
+                            className="px-3 min-h-[34px] rounded-lg bg-light-primary text-light-on-primary font-semibold cursor-pointer disabled:opacity-60"
+                          >
+                            Convert → Admitted
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setDeleteEnquiryTarget(enq)}
+                          className="px-2.5 min-h-[34px] rounded-lg border border-light-error/50 text-light-error font-semibold hover:bg-light-error-container/30 cursor-pointer"
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Inline CRM Update Row */}
+                    <div className="grid grid-cols-1 md:grid-cols-12 gap-2 pt-2 border-t border-light-outline-variant/50">
+                      <select
+                        value={draft.status}
+                        onChange={(e) =>
+                          setCrmDrafts((prev) => ({
+                            ...prev,
+                            [enq.enquiryId]: { ...draft, status: e.target.value },
+                          }))
+                        }
+                        className="md:col-span-3 min-h-[38px] px-2.5 rounded-lg border border-light-outline-variant bg-white font-semibold"
+                      >
+                        <option value="New">New</option>
+                        <option value="New Enquiry">New Enquiry</option>
+                        <option value="Contacted">Contacted</option>
+                        <option value="Follow-up">Follow-up</option>
+                        <option value="Admission confirmed">Admission confirmed</option>
+                        <option value="Not interested">Not interested</option>
+                        <option value="Rejected">Rejected</option>
+                      </select>
+                      <input
+                        type="date"
+                        value={draft.followUpDate}
+                        onChange={(e) =>
+                          setCrmDrafts((prev) => ({
+                            ...prev,
+                            [enq.enquiryId]: { ...draft, followUpDate: e.target.value },
+                          }))
+                        }
+                        aria-label="Follow-up Date"
+                        className="md:col-span-2 min-h-[38px] px-2.5 rounded-lg border border-light-outline-variant bg-white"
+                      />
+                      <input
+                        type="text"
+                        value={draft.followUpNotes}
+                        onChange={(e) =>
+                          setCrmDrafts((prev) => ({
+                            ...prev,
+                            [enq.enquiryId]: { ...draft, followUpNotes: e.target.value },
+                          }))
+                        }
+                        placeholder="Follow-up notes (counselling feedback, callback time...)"
+                        className="md:col-span-5 min-h-[38px] px-3 rounded-lg border border-light-outline-variant bg-white"
+                      />
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleSaveCrmEnquiry(enq)}
+                        className="md:col-span-2 min-h-[38px] rounded-lg bg-light-secondary text-light-on-secondary font-semibold cursor-pointer disabled:opacity-60"
+                      >
+                        {busy ? 'Saving...' : 'Save CRM'}
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* ================================================================
+          TAB 3: ADMISSION APPLICATIONS QUEUE
           ================================================================ */}
       {activeTab === 'admissions' && (
         <section className="rounded-xl bg-light-surface-container-lowest border border-light-outline-variant/60 p-4 sm:p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="font-title text-base font-bold text-light-primary">
-              Admission Applications &amp; Website Enquiries
+              Admission Applications &amp; Website Registrations
             </h2>
             <div className="flex flex-wrap gap-1.5">
               {['All', 'New Enquiry', 'Pending Approval', 'Admitted', 'Rejected', 'Inactive'].map((st) => (
@@ -594,7 +1243,115 @@ export const StudentManagement: React.FC = () => {
       )}
 
       {/* ================================================================
-          TAB 3: SERVER AUDIT LOGS
+          TAB 4: BATCHES & LIVE SEAT CAPACITY
+          ================================================================ */}
+      {activeTab === 'batches' && (
+        <section className="space-y-4">
+          {batches.length === 0 ? (
+            <div className="rounded-xl bg-light-surface-container-lowest border border-light-outline-variant/60 p-8 text-center text-xs text-light-on-surface-variant">
+              No batches configured yet. Click <strong>Create Batch</strong> to define capacity and schedule.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              {batches.map((b) => {
+                const pct = Math.min(100, Math.round((b.enrolledCount / Math.max(1, b.capacity)) * 100));
+                return (
+                  <article
+                    key={b.batchId}
+                    className="rounded-xl bg-light-surface-container-lowest border border-light-outline-variant/60 p-5 flex flex-col justify-between gap-4 text-xs"
+                  >
+                    <div className="space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <h3 className="font-title text-base font-bold text-light-primary">{b.name}</h3>
+                          <p className="text-light-on-surface-variant">
+                            {b.classLevel} • {b.board} • {b.branchId}
+                          </p>
+                        </div>
+                        <span
+                          className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
+                            b.isFull
+                              ? 'bg-light-error-container text-light-on-error-container'
+                              : 'bg-success-container text-on-success-container'
+                          }`}
+                        >
+                          {b.isFull ? 'Batch Full' : `${b.seatsRemaining} seats left`}
+                        </span>
+                      </div>
+
+                      {b.teacherName && (
+                        <p className="text-light-primary font-semibold">Faculty: {b.teacherName}</p>
+                      )}
+                      {b.scheduleSummary && (
+                        <p className="text-light-on-surface-variant">Schedule: {b.scheduleSummary}</p>
+                      )}
+                      {b.subjects.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {b.subjects.map((sub) => (
+                            <span
+                              key={sub}
+                              className="px-2 py-0.5 rounded bg-light-surface-container text-[10px] font-semibold"
+                            >
+                              {sub}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="space-y-1 pt-2">
+                        <div className="flex justify-between font-mono text-[11px]">
+                          <span>Enrolled: {b.enrolledCount}</span>
+                          <span>Capacity: {b.capacity}</span>
+                        </div>
+                        <div className="w-full h-2 rounded-full bg-light-surface-container overflow-hidden">
+                          <div
+                            className={`h-full transition-all ${b.isFull ? 'bg-light-error' : 'bg-light-primary'}`}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 pt-2 border-t border-light-outline-variant/40">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setBatchModal({
+                            mode: 'edit',
+                            batchId: b.batchId,
+                            name: b.name,
+                            branchId: b.branchId,
+                            classLevel: b.classLevel,
+                            board: b.board,
+                            subjects: b.subjects,
+                            teacherName: b.teacherName || '',
+                            scheduleSummary: b.scheduleSummary || '',
+                            capacity: String(b.capacity),
+                            published: b.published,
+                          })
+                        }
+                        className="flex-1 min-h-[36px] rounded-lg border border-light-outline-variant font-semibold text-light-primary hover:bg-light-surface-container cursor-pointer"
+                      >
+                        Edit Batch
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDeleteBatchTarget(b)}
+                        className="px-3 min-h-[36px] rounded-lg border border-light-error/50 text-light-error font-semibold hover:bg-light-error-container/30 cursor-pointer"
+                      >
+                        Archive / Delete
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* ================================================================
+          TAB 5: SERVER AUDIT LOGS
           ================================================================ */}
       {activeTab === 'audit' && (
         <section className="rounded-xl bg-light-surface-container-lowest border border-light-outline-variant/60 p-4 sm:p-5 space-y-3 overflow-x-auto">
@@ -634,7 +1391,466 @@ export const StudentManagement: React.FC = () => {
         </section>
       )}
 
-      {/* Reject Reason Modal */}
+      {/* ================================================================
+          MODALS
+          ================================================================ */}
+
+      {/* 1. Manual Student Onboarding Modal */}
+      {showAddModal && (
+        <div className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="w-full max-w-xl rounded-2xl bg-light-surface-container-lowest p-6 space-y-4 shadow-xl my-8">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="font-display text-lg text-light-primary">Manual Student Onboarding</h3>
+                <p className="text-xs text-light-on-surface-variant">
+                  Server generates a secure one-time temporary password; student sets their own password on first login.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAddModal(false)}
+                className="p-1 text-light-outline hover:text-light-primary cursor-pointer"
+              >
+                <span className="material-symbols-outlined">close</span>
+              </button>
+            </div>
+            <form onSubmit={(e) => void handleAddStudentSubmit(e)} className="space-y-3 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold mb-1">Full Student Name *</label>
+                  <input
+                    type="text"
+                    required
+                    value={newName}
+                    onChange={(e) => setNewName(e.target.value)}
+                    placeholder="e.g., Ishaan Verma"
+                    className="w-full min-h-[40px] px-3 rounded-lg border border-light-outline-variant"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">Parent / Guardian Name</label>
+                  <input
+                    type="text"
+                    value={newGuardian}
+                    onChange={(e) => setNewGuardian(e.target.value)}
+                    placeholder="Parent name"
+                    className="w-full min-h-[40px] px-3 rounded-lg border border-light-outline-variant"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">Mobile Number</label>
+                  <input
+                    type="tel"
+                    value={newPhone}
+                    onChange={(e) => setNewPhone(e.target.value)}
+                    placeholder="+91 98352..."
+                    className="w-full min-h-[40px] px-3 rounded-lg border border-light-outline-variant"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">Email Address</label>
+                  <input
+                    type="email"
+                    value={newEmail}
+                    onChange={(e) => setNewEmail(e.target.value)}
+                    placeholder="student@example.com"
+                    className="w-full min-h-[40px] px-3 rounded-lg border border-light-outline-variant"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">Branch</label>
+                  <select
+                    value={newBranchId}
+                    disabled={!isSuperAdmin}
+                    onChange={(e) => setNewBranchId(e.target.value as BranchId)}
+                    className="w-full min-h-[40px] px-2.5 rounded-lg border border-light-outline-variant"
+                  >
+                    <option value="sobhan">Sobhan Branch (HQ)</option>
+                    <option value="allalpatti">Allalpatti Branch</option>
+                    <option value="online-global">Global Online</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">Board</label>
+                  <select
+                    value={newBoard}
+                    onChange={(e) => setNewBoard(e.target.value)}
+                    className="w-full min-h-[40px] px-2.5 rounded-lg border border-light-outline-variant"
+                  >
+                    <option value="CBSE">CBSE</option>
+                    <option value="ICSE">ICSE</option>
+                    <option value="IGCSE">IGCSE / International</option>
+                    <option value="Bihar Board">Bihar Board</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">Class</label>
+                  <select
+                    value={newClass}
+                    onChange={(e) => setNewClass(e.target.value)}
+                    className="w-full min-h-[40px] px-2.5 rounded-lg border border-light-outline-variant"
+                  >
+                    {distinctClasses.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">Batch (Live Capacity)</label>
+                  <select
+                    value={newBatch}
+                    onChange={(e) => setNewBatch(e.target.value)}
+                    className="w-full min-h-[40px] px-2.5 rounded-lg border border-light-outline-variant"
+                  >
+                    {distinctBatches.map((b) => {
+                      const info = batches.find((x) => x.name === b && x.branchId === newBranchId);
+                      return (
+                        <option key={b} value={b}>
+                          {info ? `${b} (${info.enrolledCount}/${info.capacity}${info.isFull ? ' FULL' : ''})` : b}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+              </div>
+
+              {newBranchId === 'online-global' ? (
+                <div className="grid grid-cols-2 gap-3">
+                  <input
+                    type="text"
+                    value={newCity}
+                    onChange={(e) => setNewCity(e.target.value)}
+                    placeholder="City (e.g., Dubai)"
+                    className="min-h-[38px] px-3 rounded-lg border border-light-outline-variant"
+                  />
+                  <input
+                    type="text"
+                    value={newCountry}
+                    onChange={(e) => setNewCountry(e.target.value)}
+                    placeholder="Country (e.g., UAE)"
+                    className="min-h-[38px] px-3 rounded-lg border border-light-outline-variant"
+                  />
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 gap-3">
+                  <input
+                    type="text"
+                    value={newDistrict}
+                    onChange={(e) => setNewDistrict(e.target.value)}
+                    placeholder="District (Darbhanga)"
+                    className="min-h-[38px] px-3 rounded-lg border border-light-outline-variant"
+                  />
+                  <input
+                    type="text"
+                    value={newState}
+                    onChange={(e) => setNewState(e.target.value)}
+                    placeholder="State (Bihar)"
+                    className="min-h-[38px] px-3 rounded-lg border border-light-outline-variant"
+                  />
+                </div>
+              )}
+
+              <div>
+                <label className="block font-semibold mb-1">Enrolled Subjects</label>
+                <div className="flex flex-wrap gap-1.5">
+                  {SUBJECT_OPTIONS.map((subj) => {
+                    const active = newSubjects.includes(subj);
+                    return (
+                      <button
+                        key={subj}
+                        type="button"
+                        onClick={() =>
+                          setNewSubjects((prev) =>
+                            prev.includes(subj) ? prev.filter((x) => x !== subj) : [...prev, subj]
+                          )
+                        }
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border cursor-pointer ${
+                          active
+                            ? 'bg-light-primary text-light-on-primary border-light-primary'
+                            : 'bg-light-surface border-light-outline-variant'
+                        }`}
+                      >
+                        {subj}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="rounded-xl bg-light-surface p-3 border border-light-outline-variant/60 space-y-2.5">
+                <p className="font-bold text-light-primary">Initial Fee Plan &amp; Discount (Optional)</p>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <select
+                    value={newFeePlanId}
+                    onChange={(e) => handleSelectFeePlan(e.target.value)}
+                    className="min-h-[38px] px-2 rounded-lg border border-light-outline-variant bg-white"
+                  >
+                    <option value="">Custom Fee Amount</option>
+                    {feePlans
+                      .filter((p) => p.active)
+                      .map((p) => (
+                        <option key={p.planId} value={p.planId}>
+                          {p.name} (₹{p.amount})
+                        </option>
+                      ))}
+                  </select>
+                  <input
+                    type="number"
+                    min={0}
+                    value={newFeeAmount}
+                    onChange={(e) => setNewFeeAmount(e.target.value)}
+                    placeholder="Base Fee ₹"
+                    className="min-h-[38px] px-2.5 rounded-lg border border-light-outline-variant bg-white"
+                  />
+                  <input
+                    type="number"
+                    min={0}
+                    value={newDiscountAmount}
+                    onChange={(e) => setNewDiscountAmount(e.target.value)}
+                    placeholder="Discount ₹"
+                    className="min-h-[38px] px-2.5 rounded-lg border border-light-outline-variant bg-white"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="number"
+                    min={0}
+                    value={newPaidAmount}
+                    onChange={(e) => setNewPaidAmount(e.target.value)}
+                    placeholder="Initial Paid Today ₹"
+                    className="min-h-[38px] px-2.5 rounded-lg border border-light-outline-variant bg-white"
+                  />
+                  <input
+                    type="text"
+                    value={newDiscountReason}
+                    onChange={(e) => setNewDiscountReason(e.target.value)}
+                    placeholder="Discount Reason (if any)"
+                    className="min-h-[38px] px-2.5 rounded-lg border border-light-outline-variant bg-white"
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAddModal(false)}
+                  className="px-4 min-h-[40px] rounded-lg border border-light-outline-variant font-semibold cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={addBusy}
+                  className="px-4 min-h-[40px] rounded-lg bg-light-primary text-light-on-primary font-semibold cursor-pointer disabled:opacity-60"
+                >
+                  {addBusy ? 'Enrolling...' : 'Create Account & Enroll'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* 2. One-Time Temporary Password Reveal Modal */}
+      {credentialReveal && (
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-light-surface-container-lowest p-6 space-y-4 shadow-xl">
+            <h3 className="font-display text-lg text-light-primary">Student Enrolled — Temporary Credentials</h3>
+            <p className="text-xs text-light-on-surface-variant">
+              Share these login details securely with <strong>{credentialReveal.fullName}</strong> ({credentialReveal.studentId}).
+              For privacy, this temporary password is shown <strong>once only</strong> and cannot be retrieved later.
+            </p>
+            <div className="rounded-xl bg-light-surface p-4 border border-light-outline-variant space-y-2">
+              <div className="flex justify-between text-xs">
+                <span className="text-light-on-surface-variant">Student ID</span>
+                <span className="font-mono font-bold text-light-primary">{credentialReveal.studentId}</span>
+              </div>
+              <div className="flex justify-between items-center text-xs">
+                <span className="text-light-on-surface-variant">One-Time Password</span>
+                <span className="font-mono font-bold text-sm px-2.5 py-1 rounded bg-amber-100 text-amber-950">
+                  {credentialReveal.temporaryPassword}
+                </span>
+              </div>
+            </div>
+            {credentialReveal.batchCapacityWarning && (
+              <div className="rounded-lg bg-amber-50 border border-amber-300 px-3 py-2 text-xs text-amber-900">
+                Capacity Notice: {credentialReveal.batchCapacityWarning}
+              </div>
+            )}
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(
+                      `ERI Login ID: ${credentialReveal.studentId} | Temporary Password: ${credentialReveal.temporaryPassword}`
+                    );
+                    showToast('Copied one-time credentials.');
+                  } catch {
+                    showToast('Copy failed — please note the password manually.');
+                  }
+                }}
+                className="px-4 min-h-[40px] rounded-lg border border-light-outline-variant text-xs font-semibold cursor-pointer"
+              >
+                Copy Details
+              </button>
+              <button
+                type="button"
+                onClick={() => setCredentialReveal(null)}
+                className="px-4 min-h-[40px] rounded-lg bg-light-primary text-light-on-primary text-xs font-semibold cursor-pointer"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 3. Archive / Delete Student Modal */}
+      {deleteStudentTarget && (
+        <div className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-light-surface-container-lowest p-5 space-y-4 shadow-xl">
+            <h3 className="font-display text-base text-light-primary">
+              Archive or Delete — {deleteStudentTarget.name}
+            </h3>
+            <p className="text-xs text-light-on-surface-variant">
+              Archiving hides the scholar from active rosters and revokes active sessions while preserving fee receipts and
+              exam records. Super Admins may also permanently purge the record.
+            </p>
+            <div className="flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                disabled={deleteStudentBusy}
+                onClick={() => setDeleteStudentTarget(null)}
+                className="px-4 min-h-[38px] rounded-lg border border-light-outline-variant text-xs font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleteStudentBusy}
+                onClick={() => void handleConfirmDeleteStudent(false)}
+                className="px-4 min-h-[38px] rounded-lg bg-amber-600 text-white text-xs font-semibold cursor-pointer"
+              >
+                Archive Student
+              </button>
+              {isSuperAdmin && (
+                <button
+                  type="button"
+                  disabled={deleteStudentBusy}
+                  onClick={() => void handleConfirmDeleteStudent(true)}
+                  className="px-4 min-h-[38px] rounded-lg bg-light-error text-light-on-error text-xs font-semibold cursor-pointer"
+                >
+                  Permanent Delete
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 4. Convert Enquiry Modal */}
+      {convertEnquiryTarget && (
+        <div className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-light-surface-container-lowest p-5 space-y-4 shadow-xl text-xs">
+            <h3 className="font-display text-base text-light-primary">
+              Convert Enquiry → Admitted Student
+            </h3>
+            <p className="text-light-on-surface-variant">
+              Assign campus, class, and batch for <strong>{convertEnquiryTarget.studentName}</strong> ({convertEnquiryTarget.phone}).
+            </p>
+            <div className="space-y-2.5">
+              <div>
+                <label className="block font-semibold mb-1">Branch</label>
+                <select
+                  value={convertBranchId}
+                  disabled={!isSuperAdmin}
+                  onChange={(e) => setConvertBranchId(e.target.value as BranchId)}
+                  className="w-full min-h-[40px] px-2.5 rounded-lg border border-light-outline-variant"
+                >
+                  <option value="sobhan">Sobhan HQ</option>
+                  <option value="allalpatti">Allalpatti Branch</option>
+                  <option value="online-global">Global Online</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Class</label>
+                <input
+                  type="text"
+                  value={convertClassId}
+                  onChange={(e) => setConvertClassId(e.target.value)}
+                  className="w-full min-h-[40px] px-3 rounded-lg border border-light-outline-variant"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Batch</label>
+                <select
+                  value={convertBatchId}
+                  onChange={(e) => setConvertBatchId(e.target.value)}
+                  className="w-full min-h-[40px] px-2.5 rounded-lg border border-light-outline-variant"
+                >
+                  {distinctBatches.map((b) => (
+                    <option key={b} value={b}>
+                      {b}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConvertEnquiryTarget(null)}
+                className="px-4 min-h-[38px] rounded-lg border border-light-outline-variant font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={crmBusyId === convertEnquiryTarget.enquiryId}
+                onClick={() => void handleConfirmConvertEnquiry()}
+                className="px-4 min-h-[38px] rounded-lg bg-light-primary text-light-on-primary font-semibold cursor-pointer"
+              >
+                Confirm Admission
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 5. Delete Enquiry Modal */}
+      {deleteEnquiryTarget && (
+        <div className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-light-surface-container-lowest p-5 space-y-4 shadow-xl text-xs">
+            <h3 className="font-display text-base text-light-primary">Delete Enquiry?</h3>
+            <p className="text-light-on-surface-variant">
+              Remove enquiry <strong>{deleteEnquiryTarget.enquiryId}</strong> for{' '}
+              <strong>{deleteEnquiryTarget.studentName}</strong>?
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteEnquiryTarget(null)}
+                className="px-4 min-h-[38px] rounded-lg border border-light-outline-variant font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={crmBusyId === deleteEnquiryTarget.enquiryId}
+                onClick={() => void handleConfirmDeleteEnquiry()}
+                className="px-4 min-h-[38px] rounded-lg bg-light-error text-light-on-error font-semibold cursor-pointer"
+              >
+                Delete Enquiry
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 6. Reject Reason Modal */}
       {rejectModalApp && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
           <div className="w-full max-w-md rounded-2xl bg-light-surface-container-lowest p-5 space-y-4 shadow-xl">
@@ -668,111 +1884,176 @@ export const StudentManagement: React.FC = () => {
         </div>
       )}
 
-      {/* Add Student Modal */}
-      {showAddModal && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <div className="w-full max-w-md rounded-2xl bg-light-surface-container-lowest p-6 space-y-4 shadow-xl">
-            <div className="flex items-center justify-between">
-              <h3 className="font-display text-lg text-light-primary">Enroll New Scholar</h3>
-              <button
-                type="button"
-                onClick={() => setShowAddModal(false)}
-                className="p-1 text-light-outline hover:text-light-primary cursor-pointer"
-              >
-                <span className="material-symbols-outlined">close</span>
-              </button>
-            </div>
-            <form onSubmit={handleAddStudent} className="space-y-3 text-xs">
-              <div>
-                <label className="block font-semibold mb-1">Full Student Name</label>
-                <input
-                  type="text"
-                  value={newName}
-                  onChange={(e) => setNewName(e.target.value)}
-                  placeholder="e.g., Ishaan Verma"
-                  className="w-full min-h-[44px] px-3 rounded-lg border border-light-outline-variant"
-                />
-              </div>
+      {/* 7. Create / Edit Batch Modal */}
+      {batchModal && (
+        <div className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
+          <div className="w-full max-w-lg rounded-2xl bg-light-surface-container-lowest p-6 space-y-4 shadow-xl text-xs">
+            <h3 className="font-display text-lg text-light-primary">
+              {batchModal.mode === 'create' ? 'Create New Batch' : `Edit Batch — ${batchModal.name}`}
+            </h3>
+            <form onSubmit={(e) => void handleSaveBatch(e)} className="space-y-3">
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block font-semibold mb-1">Class</label>
-                  <select
-                    value={newClass}
-                    onChange={(e) => setNewClass(e.target.value)}
-                    className="w-full min-h-[44px] px-2.5 rounded-lg border border-light-outline-variant"
-                  >
-                    <option>Class 12</option>
-                    <option>Class 11</option>
-                    <option>Class 10</option>
-                    <option>IGCSE 10</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block font-semibold mb-1">Batch</label>
-                  <select
-                    value={newBatch}
-                    onChange={(e) => setNewBatch(e.target.value)}
-                    className="w-full min-h-[44px] px-2.5 rounded-lg border border-light-outline-variant"
-                  >
-                    <option>Bio-A</option>
-                    <option>Bio-B</option>
-                    <option>Found-A</option>
-                    <option>IGCSE-Global</option>
-                  </select>
-                </div>
-              </div>
-              <div>
-                <label className="block font-semibold mb-1">Branch</label>
-                <select
-                  value={newBranch}
-                  onChange={(e) =>
-                    setNewBranch(e.target.value as 'Sobhan Branch' | 'Allalpatti Branch' | 'Global Online')
-                  }
-                  className="w-full min-h-[44px] px-2.5 rounded-lg border border-light-outline-variant"
-                >
-                  <option>Sobhan Branch</option>
-                  <option>Allalpatti Branch</option>
-                  <option>Global Online</option>
-                </select>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-semibold mb-1">Guardian Name</label>
+                  <label className="block font-semibold mb-1">Batch Name *</label>
                   <input
                     type="text"
-                    value={newGuardian}
-                    onChange={(e) => setNewGuardian(e.target.value)}
-                    placeholder="Parent name"
-                    className="w-full min-h-[44px] px-3 rounded-lg border border-light-outline-variant"
+                    required
+                    value={batchModal.name}
+                    onChange={(e) => setBatchModal({ ...batchModal, name: e.target.value })}
+                    placeholder="e.g., Bio-Morning-A"
+                    className="w-full min-h-[40px] px-3 rounded-lg border border-light-outline-variant"
                   />
                 </div>
                 <div>
-                  <label className="block font-semibold mb-1">Phone</label>
+                  <label className="block font-semibold mb-1">Branch</label>
+                  <select
+                    value={batchModal.branchId}
+                    disabled={batchModal.mode === 'edit' || !isSuperAdmin}
+                    onChange={(e) => setBatchModal({ ...batchModal, branchId: e.target.value as BranchId })}
+                    className="w-full min-h-[40px] px-2.5 rounded-lg border border-light-outline-variant disabled:opacity-70"
+                  >
+                    <option value="sobhan">Sobhan HQ</option>
+                    <option value="allalpatti">Allalpatti Branch</option>
+                    <option value="online-global">Global Online</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">Class Level</label>
                   <input
-                    type="tel"
-                    value={newPhone}
-                    onChange={(e) => setNewPhone(e.target.value)}
-                    placeholder="+91 98352..."
-                    className="w-full min-h-[44px] px-3 rounded-lg border border-light-outline-variant"
+                    type="text"
+                    value={batchModal.classLevel}
+                    onChange={(e) => setBatchModal({ ...batchModal, classLevel: e.target.value })}
+                    className="w-full min-h-[40px] px-3 rounded-lg border border-light-outline-variant"
                   />
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">Board</label>
+                  <input
+                    type="text"
+                    value={batchModal.board}
+                    onChange={(e) => setBatchModal({ ...batchModal, board: e.target.value })}
+                    className="w-full min-h-[40px] px-3 rounded-lg border border-light-outline-variant"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">Lead Teacher Name</label>
+                  <input
+                    type="text"
+                    value={batchModal.teacherName}
+                    onChange={(e) => setBatchModal({ ...batchModal, teacherName: e.target.value })}
+                    placeholder="e.g., Chand Sir"
+                    className="w-full min-h-[40px] px-3 rounded-lg border border-light-outline-variant"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">Seat Capacity</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={500}
+                    value={batchModal.capacity}
+                    onChange={(e) => setBatchModal({ ...batchModal, capacity: e.target.value })}
+                    className="w-full min-h-[40px] px-3 rounded-lg border border-light-outline-variant"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Schedule Summary</label>
+                <input
+                  type="text"
+                  value={batchModal.scheduleSummary}
+                  onChange={(e) => setBatchModal({ ...batchModal, scheduleSummary: e.target.value })}
+                  placeholder="Mon–Sat • 7:00 AM – 8:30 AM"
+                  className="w-full min-h-[40px] px-3 rounded-lg border border-light-outline-variant"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Subjects</label>
+                <div className="flex flex-wrap gap-1.5">
+                  {SUBJECT_OPTIONS.map((sub) => {
+                    const active = batchModal.subjects.includes(sub);
+                    return (
+                      <button
+                        key={sub}
+                        type="button"
+                        onClick={() =>
+                          setBatchModal({
+                            ...batchModal,
+                            subjects: active
+                              ? batchModal.subjects.filter((x) => x !== sub)
+                              : [...batchModal.subjects, sub],
+                          })
+                        }
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border cursor-pointer ${
+                          active
+                            ? 'bg-light-primary text-light-on-primary border-light-primary'
+                            : 'bg-light-surface border-light-outline-variant'
+                        }`}
+                      >
+                        {sub}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setShowAddModal(false)}
-                  className="px-4 min-h-[40px] rounded-lg border border-light-outline-variant font-semibold cursor-pointer"
+                  onClick={() => setBatchModal(null)}
+                  className="px-4 min-h-[38px] rounded-lg border border-light-outline-variant font-semibold cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-4 min-h-[40px] rounded-lg bg-light-primary text-light-on-primary font-semibold cursor-pointer"
+                  disabled={batchSaving}
+                  className="px-4 min-h-[38px] rounded-lg bg-light-primary text-light-on-primary font-semibold cursor-pointer"
                 >
-                  Confirm Enrollment
+                  {batchSaving ? 'Saving...' : 'Save Batch'}
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* 8. Delete / Archive Batch Modal */}
+      {deleteBatchTarget && (
+        <div className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-light-surface-container-lowest p-5 space-y-4 shadow-xl text-xs">
+            <h3 className="font-display text-base text-light-primary">
+              Archive or Delete Batch — {deleteBatchTarget.name}
+            </h3>
+            <p className="text-light-on-surface-variant">
+              Currently {deleteBatchTarget.enrolledCount} enrolled student(s) in this batch.
+            </p>
+            <div className="flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteBatchTarget(null)}
+                className="px-4 min-h-[38px] rounded-lg border border-light-outline-variant font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={batchSaving}
+                onClick={() => void handleConfirmDeleteBatch(false)}
+                className="px-4 min-h-[38px] rounded-lg bg-amber-600 text-white font-semibold cursor-pointer"
+              >
+                Archive Batch
+              </button>
+              {isSuperAdmin && (
+                <button
+                  type="button"
+                  disabled={batchSaving}
+                  onClick={() => void handleConfirmDeleteBatch(true)}
+                  className="px-4 min-h-[38px] rounded-lg bg-light-error text-light-on-error font-semibold cursor-pointer"
+                >
+                  Permanent Delete
+                </button>
+              )}
+            </div>
           </div>
         </div>
       )}

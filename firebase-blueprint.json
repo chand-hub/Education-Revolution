@@ -7,7 +7,7 @@
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
-        "role": { "type": "string", "enum": ["admin", "teacher", "student", "international_student"] },
+        "role": { "type": "string", "enum": ["admin", "branch_manager", "teacher", "student", "international_student"] },
         "curriculum": { "type": "string", "enum": ["cbse", "icse", "igcse", "a_level"] },
         "branchId": { "type": "string", "enum": ["sobhan", "allalpatti", "online-global"] },
         "batchId": { "type": "string", "minLength": 1, "maxLength": 64 },
@@ -360,7 +360,7 @@
       "properties": {
         "simId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "title": { "type": "string", "minLength": 1, "maxLength": 160 },
-        "subject": { "type": "string", "enum": ["Physics", "Chemistry", "Biology"] },
+        "subject": { "type": "string", "enum": ["Physics", "Chemistry", "Biology", "Mathematics"] },
         "classRange": { "type": "string", "minLength": 1, "maxLength": 40 },
         "curriculum": { "type": "string", "enum": ["CBSE", "IGCSE", "All"] },
         "difficulty": { "type": "string", "enum": ["Beginner", "Intermediate", "Advanced"] },
@@ -370,7 +370,7 @@
         "duration": { "type": "string", "maxLength": 24 },
         "description": { "type": "string", "maxLength": 500 },
         "formula": { "type": "string", "maxLength": 120 },
-        "simPreset": { "type": "string", "enum": ["h2o", "carbon", "cell", "solenoid"] },
+        "simPreset": { "type": "string", "minLength": 1, "maxLength": 80 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["simId", "title", "subject", "classRange", "curriculum", "difficulty", "mode", "enabled", "published", "simPreset", "updatedAt"]

@@ -7,6 +7,7 @@ import React from 'react';
 import { AppProvider, useApp } from './context/AppContext';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ScreenSwitcher } from './components/ScreenSwitcher';
+import { ChangePasswordCard } from './components/ChangePasswordCard';
 import { canAccessRoute, getDefaultRouteForUser } from './services/authService';
 import { PublicHomepage } from './pages/PublicHomepage';
 import { LoginPage } from './pages/LoginPage';
@@ -167,7 +168,7 @@ const ProtectedGate: React.FC<{
 };
 
 const ActiveScreen: React.FC = () => {
-  const { route, authReady, currentUser } = useApp();
+  const { route, authReady, currentUser, signOut } = useApp();
 
   if (!authReady && route !== 'home' && route !== 'login') {
     return (
@@ -183,6 +184,37 @@ const ActiveScreen: React.FC = () => {
   const access = canAccessRoute(route, currentUser);
   if (!access.allowed && access.reason) {
     return <ProtectedGate reason={access.reason} />;
+  }
+
+  if (currentUser?.mustChangePassword && route !== 'home' && route !== 'login') {
+    return (
+      <div className="min-h-screen bg-light-background flex items-center justify-center p-4 sm:p-6">
+        <div className="max-w-xl w-full space-y-4">
+          <div className="rounded-2xl bg-warning-container/70 border border-warning/40 p-4 flex items-start gap-3">
+            <span className="material-symbols-outlined text-on-warning-container mt-0.5">shield_lock</span>
+            <div className="space-y-1 text-xs">
+              <p className="font-title text-sm font-bold text-light-primary">
+                First-Login Password Update Required
+              </p>
+              <p className="text-light-on-surface-variant leading-relaxed">
+                Your account was provisioned with a temporary password for <strong>{currentUser.displayName}</strong>.
+                Create your own private password below to unlock your ERI portal. No administrator can see your new password.
+              </p>
+            </div>
+          </div>
+          <ChangePasswordCard />
+          <div className="flex justify-end">
+            <button
+              type="button"
+              onClick={() => void signOut()}
+              className="px-4 min-h-[40px] rounded-lg border border-light-outline-variant text-xs font-label font-semibold text-light-primary hover:bg-light-surface-container cursor-pointer"
+            >
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
   }
 
   switch (route) {
