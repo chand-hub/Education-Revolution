@@ -109,6 +109,9 @@ export class EriD1Store {
     await this.ensureColumn('auth_accounts', 'locked_until', 'INTEGER');
     await this.ensureColumn('auth_accounts', 'password_updated_at', 'TEXT');
     await this.ensureColumn('auth_accounts', 'must_change_password', 'INTEGER NOT NULL DEFAULT 0');
+    await this.ensureColumn('auth_accounts', 'admission_number', 'TEXT');
+    await this.ensureColumn('auth_accounts', 'activation_status', "TEXT NOT NULL DEFAULT 'active'");
+    await this.ensureColumn('auth_accounts', 'activated_at', 'TEXT');
     await this.ensureColumn('public_enquiries', 'guardian_name', 'TEXT');
     await this.ensureColumn('public_enquiries', 'district', 'TEXT');
     await this.ensureColumn('public_enquiries', 'state', 'TEXT');
@@ -138,7 +141,26 @@ export class EriD1Store {
     await this.ensureColumn('students', 'discount_amount', 'INTEGER NOT NULL DEFAULT 0');
     await this.ensureColumn('students', 'discount_reason', 'TEXT');
     await this.ensureColumn('students', 'archived', 'INTEGER NOT NULL DEFAULT 0');
+    await this.ensureColumn('students', 'admission_number', 'TEXT');
+    await this.ensureColumn('students', 'activation_status', "TEXT NOT NULL DEFAULT 'active'");
+    await this.ensureColumn('students', 'activated_at', 'TEXT');
+    await this.ensureColumn('otp_challenges', 'target_uid', 'TEXT');
+    await this.ensureColumn('otp_challenges', 'email', 'TEXT');
+    await this.ensureColumn('otp_challenges', 'ip_hash', 'TEXT');
+    await this.ensureColumn('otp_challenges', 'resend_available_at', 'INTEGER');
     await this.ensureColumn('exam_attempts', 'manual_grades_json', "TEXT NOT NULL DEFAULT '{}'");
+    await this.db.batch([
+      this.db.prepare(
+        `CREATE UNIQUE INDEX IF NOT EXISTS idx_auth_accounts_adm_no ON auth_accounts(admission_number) WHERE admission_number IS NOT NULL AND admission_number != ''`
+      ),
+      this.db.prepare(
+        `CREATE UNIQUE INDEX IF NOT EXISTS idx_students_adm_no ON students(admission_number) WHERE admission_number IS NOT NULL AND admission_number != ''`
+      ),
+      this.db.prepare(
+        `CREATE INDEX IF NOT EXISTS idx_otp_phone_purpose ON otp_challenges(phone_e164, purpose, created_at DESC)`
+      ),
+      this.db.prepare(`CREATE INDEX IF NOT EXISTS idx_otp_token ON otp_challenges(verification_token)`),
+    ]);
     await this.seedPublicSiteDefaults();
     initializedDbs.add(this.db);
   }
@@ -1203,6 +1225,19 @@ export class EriD1Store {
     return `ERI-${year}-${seq}-${randomHex(2).toUpperCase()}`;
   }
 
+  async generateAdmissionNumber(): Promise<string> {
+    const year = new Date().getFullYear();
+    const stuRow = await this.db.prepare('SELECT COUNT(*) AS cnt FROM students').first<{ cnt: number }>();
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const seq = 1000 + Number(stuRow?.cnt || 0) + attempt + 1;
+      const candidate = `ERI-ADM-${year}-${seq}-${randomHex(2).toUpperCase()}`;
+      if (!(await this.isAdmissionNumberTaken(candidate))) {
+        return candidate;
+      }
+    }
+    return `ERI-ADM-${year}-${Date.now().toString(36).toUpperCase()}`;
+  }
+
   async getAccountByUid(uid: string): Promise<AuthAccountRow | null> {
     return this.db.prepare('SELECT * FROM auth_accounts WHERE uid = ?').bind(uid).first<AuthAccountRow>();
   }
@@ -1216,6 +1251,36 @@ export class EriD1Store {
       .prepare('SELECT * FROM auth_accounts WHERE LOWER(email) = LOWER(?)')
       .bind(email.trim())
       .first<AuthAccountRow>();
+  }
+
+  async getAccountByAdmissionNumber(admissionNumber: string): Promise<AuthAccountRow | null> {
+    const cleaned = admissionNumber.trim();
+    if (!cleaned) return null;
+    const acc = await this.db
+      .prepare('SELECT * FROM auth_accounts WHERE LOWER(admission_number) = LOWER(?) OR LOWER(student_id) = LOWER(?)')
+      .bind(cleaned, cleaned)
+      .first<AuthAccountRow>();
+    if (acc) return acc;
+    const stu = await this.db
+      .prepare('SELECT uid FROM students WHERE LOWER(admission_number) = LOWER(?)')
+      .bind(cleaned)
+      .first<{ uid?: string | null }>();
+    return stu?.uid ? this.getAccountByUid(String(stu.uid)) : null;
+  }
+
+  async isAdmissionNumberTaken(admissionNumber: string): Promise<boolean> {
+    const cleaned = admissionNumber.trim();
+    if (!cleaned) return false;
+    const accHit = await this.db
+      .prepare('SELECT uid FROM auth_accounts WHERE LOWER(admission_number) = LOWER(?) OR LOWER(student_id) = LOWER(?)')
+      .bind(cleaned, cleaned)
+      .first<{ uid: string }>();
+    if (accHit) return true;
+    const stuHit = await this.db
+      .prepare('SELECT student_id FROM students WHERE LOWER(admission_number) = LOWER(?) OR LOWER(student_id) = LOWER(?)')
+      .bind(cleaned, cleaned)
+      .first<{ student_id: string }>();
+    return Boolean(stuHit);
   }
 
   async hasInitializedAdmin(primaryAdminE164: string): Promise<boolean> {
@@ -1316,25 +1381,33 @@ export class EriD1Store {
 
   async getLatestOtpCooldownRemaining(phoneE164: string, purpose: OtpChallengeRow['purpose']): Promise<number> {
     const row = await this.db
-      .prepare(`SELECT created_at FROM otp_challenges WHERE phone_e164 = ? AND purpose = ? ORDER BY created_at DESC LIMIT 1`)
+      .prepare(
+        `SELECT created_at, resend_available_at FROM otp_challenges
+         WHERE phone_e164 = ? AND purpose = ?
+         ORDER BY created_at DESC LIMIT 1`
+      )
       .bind(phoneE164, purpose)
-      .first<{ created_at: number }>();
+      .first<{ created_at: number; resend_available_at?: number | null }>();
     if (!row) return 0;
-    const elapsedSec = Math.floor((Date.now() - row.created_at) / 1000);
-    return elapsedSec < 60 ? 60 - elapsedSec : 0;
+    const availableAt = row.resend_available_at || row.created_at + 60 * 1000;
+    const remainingMs = availableAt - Date.now();
+    return remainingMs > 0 ? Math.ceil(remainingMs / 1000) : 0;
   }
 
   async insertOtpChallenge(row: OtpChallengeRow): Promise<void> {
     await this.db
       .prepare(
         `INSERT INTO otp_challenges (
-          challenge_id, phone_e164, purpose, code_hash, provider, attempts, max_attempts,
-          verified, verification_token, used, expires_at, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          challenge_id, phone_e164, target_uid, email, ip_hash, purpose, code_hash, provider,
+          attempts, max_attempts, verified, verification_token, used, resend_available_at, expires_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .bind(
         row.challenge_id,
         row.phone_e164,
+        row.target_uid ?? null,
+        row.email ?? null,
+        row.ip_hash ?? null,
         row.purpose,
         row.code_hash,
         row.provider,
@@ -1343,10 +1416,44 @@ export class EriD1Store {
         row.verified,
         row.verification_token,
         row.used,
+        row.resend_available_at ?? row.created_at + 60 * 1000,
         row.expires_at,
         row.created_at
       )
       .run();
+  }
+
+  async invalidateAndInsertEmailOtp(row: OtpChallengeRow): Promise<void> {
+    await this.db.batch([
+      this.db
+        .prepare('UPDATE otp_challenges SET used = 1 WHERE phone_e164 = ? AND purpose = ? AND used = 0')
+        .bind(row.phone_e164, row.purpose),
+      this.db
+        .prepare(
+          `INSERT INTO otp_challenges (
+            challenge_id, phone_e164, target_uid, email, ip_hash, purpose, code_hash, provider,
+            attempts, max_attempts, verified, verification_token, used, resend_available_at, expires_at, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          row.challenge_id,
+          row.phone_e164,
+          row.target_uid ?? null,
+          row.email ?? null,
+          row.ip_hash ?? null,
+          row.purpose,
+          row.code_hash,
+          row.provider,
+          row.attempts,
+          row.max_attempts,
+          row.verified,
+          row.verification_token,
+          row.used,
+          row.resend_available_at ?? row.created_at + 60 * 1000,
+          row.expires_at,
+          row.created_at
+        ),
+    ]);
   }
 
   async getOtpChallenge(challengeId: string): Promise<OtpChallengeRow | null> {
@@ -1356,22 +1463,85 @@ export class EriD1Store {
       .first<OtpChallengeRow>();
   }
 
+  async verifyEmailOtpChallenge(params: {
+    challengeId: string;
+    phoneE164: string;
+    allowedPurposes: OtpChallengeRow['purpose'][];
+    verifyOtpFn: (challengeId: string, storedHash: string) => Promise<boolean>;
+    verificationToken: string;
+  }): Promise<
+    | { ok: true; challenge: OtpChallengeRow }
+    | { ok: false; error: string; status: number }
+  > {
+    const challenge = await this.getOtpChallenge(params.challengeId);
+    if (
+      !challenge ||
+      challenge.phone_e164 !== params.phoneE164 ||
+      !params.allowedPurposes.includes(challenge.purpose)
+    ) {
+      return { ok: false, error: 'Invalid or expired verification code.', status: 400 };
+    }
+    if (challenge.used) {
+      return { ok: false, error: 'This verification code has already been used. Request a new code.', status: 400 };
+    }
+    if (Date.now() > challenge.expires_at) {
+      return { ok: false, error: 'This verification code has expired. Request a new code.', status: 400 };
+    }
+    if (challenge.attempts >= challenge.max_attempts) {
+      return {
+        ok: false,
+        error: 'Maximum OTP verification attempts exceeded. Please request a new code.',
+        status: 429,
+      };
+    }
+
+    const matched = await params.verifyOtpFn(challenge.challenge_id, challenge.code_hash);
+    if (!matched) {
+      const nextAttempts = challenge.attempts + 1;
+      await this.db
+        .prepare('UPDATE otp_challenges SET attempts = ? WHERE challenge_id = ?')
+        .bind(nextAttempts, challenge.challenge_id)
+        .run();
+      const left = Math.max(0, challenge.max_attempts - nextAttempts);
+      return {
+        ok: false,
+        error:
+          left > 0
+            ? `Incorrect verification code. ${left} attempt${left === 1 ? '' : 's'} remaining.`
+            : 'Maximum OTP verification attempts exceeded. Please request a new code.',
+        status: left > 0 ? 400 : 429,
+      };
+    }
+
+    await this.db
+      .prepare('UPDATE otp_challenges SET verified = 1, verification_token = ? WHERE challenge_id = ?')
+      .bind(params.verificationToken, challenge.challenge_id)
+      .run();
+    const fresh = (await this.getOtpChallenge(challenge.challenge_id))!;
+    return { ok: true, challenge: fresh };
+  }
+
   async consumeVerificationToken(
     token: string,
     phoneE164: string,
-    purpose: OtpChallengeRow['purpose']
-  ): Promise<boolean> {
+    allowedPurposes: OtpChallengeRow['purpose'] | OtpChallengeRow['purpose'][]
+  ): Promise<OtpChallengeRow | null> {
+    const purposes = Array.isArray(allowedPurposes) ? allowedPurposes : [allowedPurposes];
     const row = await this.db
       .prepare(
         `SELECT * FROM otp_challenges
-         WHERE verification_token = ? AND phone_e164 = ? AND purpose = ? AND verified = 1 AND used = 0`
+         WHERE verification_token = ? AND phone_e164 = ? AND verified = 1 AND used = 0`
       )
-      .bind(token, phoneE164, purpose)
+      .bind(token, phoneE164)
       .first<OtpChallengeRow>();
-    if (!row) return false;
-    if (Date.now() > row.expires_at + 10 * 60 * 1000) return false;
-    await this.db.prepare('UPDATE otp_challenges SET used = 1 WHERE challenge_id = ?').bind(row.challenge_id).run();
-    return true;
+    if (!row || !purposes.includes(row.purpose)) return null;
+    if (Date.now() > row.expires_at + 10 * 60 * 1000) return null;
+    const res = await this.db
+      .prepare('UPDATE otp_challenges SET used = 1 WHERE challenge_id = ? AND used = 0')
+      .bind(row.challenge_id)
+      .run();
+    if (res.meta?.changes === 0) return null;
+    return row;
   }
 
   async listNotifications(branchScope: ServerBranchScope): Promise<NotificationRow[]> {
@@ -2091,10 +2261,10 @@ export class EriD1Store {
     const safeAccounts = (
       await this.db
         .prepare(
-          `SELECT uid, student_id, full_name, phone_e164, country_code, email, role, branch_id, branch_scope,
+          `SELECT uid, student_id, admission_number, full_name, phone_e164, country_code, email, role, branch_id, branch_scope,
                   curriculum, class_id, subject, batch_id, academic_session, learning_mode, guardian_name,
                   country, registration_method, phone_verified, email_verified, admission_status,
-                  account_status, must_change_password, created_at, updated_at
+                  account_status, activation_status, activated_at, must_change_password, created_at, updated_at
            FROM auth_accounts ORDER BY created_at DESC`
         )
         .all<Record<string, unknown>>()
@@ -2143,7 +2313,7 @@ export class EriD1Store {
     }
 
     return {
-      schemaVersion: '0003_master_upgrade',
+      schemaVersion: '0004_secure_email_otp_auth',
       exportedAt: this.nowIso(),
       secretFieldsOmitted: ['password_hash', 'token_hash', 'code_hash', 'otp_challenges'],
       tables,

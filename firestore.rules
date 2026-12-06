@@ -56,7 +56,8 @@ service cloud.firestore {
       && data.keys().hasOnly([
         'uid', 'displayName', 'role', 'curriculum', 'branchId',
         'batchId', 'accountStatus', 'enrollmentStatus', 'timezone',
-        'academicSession', 'admissionStatus', 'phoneVerified', 'registrationMethod',
+        'academicSession', 'admissionStatus', 'admissionNumber', 'activationStatus', 'activatedAt',
+        'phoneVerified', 'registrationMethod',
         'createdAt', 'updatedAt'
       ])
       && data.uid is string && data.uid == userId && isValidId(data.uid)
@@ -68,6 +69,9 @@ service cloud.firestore {
       && (!('timezone' in data) || data.timezone in ['GST', 'GMT', 'SGT', 'EST', 'IST'])
       && (!('academicSession' in data) || (data.academicSession is string && data.academicSession.size() <= 32))
       && (!('admissionStatus' in data) || data.admissionStatus in ['New Enquiry', 'OTP Verified', 'Registration Completed', 'Pending Approval', 'Admitted', 'Rejected', 'Inactive'])
+      && (!('admissionNumber' in data) || (data.admissionNumber is string && data.admissionNumber.size() <= 64))
+      && (!('activationStatus' in data) || data.activationStatus in ['pending_activation', 'active', 'suspended'])
+      && (!('activatedAt' in data) || (data.activatedAt is string && data.activatedAt.size() <= 64))
       && (!('phoneVerified' in data) || data.phoneVerified is bool)
       && (!('registrationMethod' in data) || (data.registrationMethod is string && data.registrationMethod.size() <= 48))
       && data.accountStatus in ['active', 'suspended']
@@ -125,16 +129,18 @@ service cloud.firestore {
         'branchId', 'curriculum', 'enrollmentStatus', 'feeStatus', 'feeAmount', 'feePaid', 'feeDue', 'createdAt', 'updatedAt'
       ])
       && data.keys().hasOnly([
-        'studentId', 'uid', 'rollNo', 'name', 'classLevel', 'batch', 'branch',
+        'studentId', 'uid', 'rollNo', 'admissionNumber', 'name', 'classLevel', 'batch', 'branch',
         'branchId', 'curriculum', 'guardian', 'phone', 'attendance',
         'enrollmentStatus', 'feeStatus', 'feeAmount', 'feePaid', 'feeDue',
         'paymentMethod', 'lastPaidDate', 'receiptNo', 'avatar',
-        'academicSession', 'admissionStatus', 'phoneVerified', 'registrationMethod',
+        'academicSession', 'admissionStatus', 'activationStatus', 'activatedAt',
+        'phoneVerified', 'registrationMethod',
         'createdAt', 'updatedAt'
       ])
       && data.studentId == studentId && isValidId(data.studentId)
       && isValidId(data.uid)
       && data.rollNo is string && data.rollNo.size() >= 1 && data.rollNo.size() <= 40
+      && (!('admissionNumber' in data) || (data.admissionNumber is string && data.admissionNumber.size() <= 64))
       && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
       && data.classLevel is string && data.classLevel.size() >= 1 && data.classLevel.size() <= 40
       && data.batch is string && data.batch.size() >= 1 && data.batch.size() <= 64
@@ -146,6 +152,8 @@ service cloud.firestore {
       && (!('attendance' in data) || (data.attendance is string && data.attendance.size() <= 20))
       && (!('academicSession' in data) || (data.academicSession is string && data.academicSession.size() <= 32))
       && (!('admissionStatus' in data) || data.admissionStatus in ['New Enquiry', 'OTP Verified', 'Registration Completed', 'Pending Approval', 'Admitted', 'Rejected', 'Inactive'])
+      && (!('activationStatus' in data) || data.activationStatus in ['pending_activation', 'active', 'suspended'])
+      && (!('activatedAt' in data) || (data.activatedAt is string && data.activatedAt.size() <= 64))
       && (!('phoneVerified' in data) || data.phoneVerified is bool)
       && (!('registrationMethod' in data) || (data.registrationMethod is string && data.registrationMethod.size() <= 48))
       && data.enrollmentStatus in ['enrolled', 'pending_review', 'suspended']
@@ -434,7 +442,7 @@ service cloud.firestore {
         'admissionStatus', 'read', 'applicationId', 'studentId', 'createdAt', 'updatedAt'
       ])
       && data.notificationId == notificationId && isValidId(data.notificationId)
-      && data.type in ['new_enquiry', 'indian_registration', 'international_registration', 'mobile_verified', 'account_created']
+      && data.type in ['new_enquiry', 'indian_registration', 'international_registration', 'mobile_verified', 'account_created', 'password_reset_request', 'teacher_onboarded']
       && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 120
       && (!('phoneNumber' in data) || (data.phoneNumber is string && data.phoneNumber.size() <= 32))
       && (!('countryCode' in data) || (data.countryCode is string && data.countryCode.size() <= 12))
@@ -792,6 +800,11 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time;
       allow delete: if isValidId(applicationId) && isAdmin();
+    }
+
+    // OTP Challenges are server-side only (Cloudflare D1 / SQLite); deny all client Firestore access
+    match /otpChallenges/{challengeId} {
+      allow read, write: if false;
     }
   }
 }

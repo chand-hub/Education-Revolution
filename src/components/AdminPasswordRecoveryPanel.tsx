@@ -53,6 +53,13 @@ export const AdminPasswordRecoveryPanel: React.FC = () => {
     expiresAt: number;
   } | null>(null);
 
+  // Ephemeral notice shown after pre-registering a passwordless account
+  const [preRegisteredNotice, setPreRegisteredNotice] = useState<{
+    title: string;
+    subtitle: string;
+    instructions: string;
+  } | null>(null);
+
   // Reject modal state
   const [rejectTarget, setRejectTarget] = useState<PasswordResetRequestItem | null>(null);
   const [rejectReason, setRejectReason] = useState('Caller identity could not be verified.');
@@ -74,7 +81,6 @@ export const AdminPasswordRecoveryPanel: React.FC = () => {
   const [sEmail, setSEmail] = useState('');
   const [sPhone, setSPhone] = useState('');
   const [sBranch, setSBranch] = useState<BranchId>('sobhan');
-  const [sIssueTemp, setSIssueTemp] = useState(true);
   const [creatingStaff, setCreatingStaff] = useState(false);
 
   const loadData = async () => {
@@ -142,33 +148,32 @@ export const AdminPasswordRecoveryPanel: React.FC = () => {
 
   const handleCreateTeacher = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!tFullName.trim() || (!tEmail.trim() && !tPhone.trim())) {
-      showToast('Enter teacher full name and at least an email or mobile number.');
+    if (!tFullName.trim() || !tEmail.trim() || !tPhone.trim()) {
+      showToast('Enter teacher full name, mobile number, and email address (required for Gmail OTP activation).');
       return;
     }
     setCreatingTeacher(true);
     try {
+      const cleanedPhone = tPhone.replace(/\D/g, '');
       const res = await createAdminTeacher({
         fullName: tFullName.trim(),
-        email: tEmail.trim() || undefined,
-        phoneNumber: tPhone.trim() ? tPhone.replace(/\D/g, '') : undefined,
+        email: tEmail.trim(),
+        phoneNumber: cleanedPhone,
         countryCode: '+91',
         subject: tSubject.trim() || 'Biology / Science',
         branchId: tBranch,
         branchScope: tBranch,
         permissions: tPerms,
       });
-      const fullUrl = `${window.location.origin}${res.onboardingPath}`;
-      setIssuedSecretLink({
-        title: `One-Time Faculty Onboarding Link for ${res.teacher.displayName}`,
-        token: res.onboardingToken,
-        urlPath: fullUrl,
-        expiresAt: res.expiresAt,
+      setPreRegisteredNotice({
+        title: `Teacher Pre-Registered — ${res.teacher.displayName}`,
+        subtitle: 'Pending First-Time Gmail OTP Activation (Zero-Password-Visibility Policy)',
+        instructions: `Faculty Login Mobile: +91 ${cleanedPhone} | OTP Email: ${tEmail.trim()} | Instruct them to open Portal -> Teacher -> Activate Account and verify their 6-digit Gmail OTP to create their own password.`,
       });
       setTFullName('');
       setTEmail('');
       setTPhone('');
-      showToast(`Teacher account created for ${res.teacher.displayName}. Share the one-time setup link.`);
+      showToast(`Teacher ${res.teacher.displayName} pre-registered. Ready for Gmail OTP activation.`);
       await loadData();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to create teacher account.');
@@ -209,40 +214,30 @@ export const AdminPasswordRecoveryPanel: React.FC = () => {
 
   const handleCreateStaff = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!sFullName.trim() || (!sEmail.trim() && !sPhone.trim())) {
-      showToast('Enter staff full name and either email or +91 mobile number.');
+    if (!sFullName.trim() || !sEmail.trim() || !sPhone.trim()) {
+      showToast('Enter staff full name, +91 mobile number, and email address (required for Gmail OTP activation).');
       return;
     }
     setCreatingStaff(true);
     try {
+      const cleanedPhone = sPhone.replace(/\D/g, '');
       const res = await createAdminStaffApi({
         role: sRole,
         fullName: sFullName.trim(),
-        email: sEmail.trim() || undefined,
-        phoneNumber: sPhone.trim() ? sPhone.replace(/\D/g, '') : undefined,
+        email: sEmail.trim(),
+        phoneNumber: cleanedPhone,
         countryCode: '+91',
         branchId: sBranch,
-        issueTemporaryPassword: sIssueTemp,
       });
-      if (res.temporaryPassword) {
-        setIssuedSecretLink({
-          title: `One-Time Temporary Password for ${res.staff.displayName} (${sRole.replace('_', ' ')})`,
-          token: res.temporaryPassword,
-          urlPath: res.temporaryPassword,
-          expiresAt: Date.now() + 24 * 60 * 60 * 1000,
-        });
-      } else if (res.onboardingPath && res.onboardingToken) {
-        setIssuedSecretLink({
-          title: `One-Time Onboarding Link for ${res.staff.displayName}`,
-          token: res.onboardingToken,
-          urlPath: `${window.location.origin}${res.onboardingPath}`,
-          expiresAt: res.expiresAt || Date.now() + 24 * 60 * 60 * 1000,
-        });
-      }
+      setPreRegisteredNotice({
+        title: `${sRole.replace('_', ' ')} Pre-Registered — ${res.staff.displayName}`,
+        subtitle: 'Pending First-Time Gmail OTP Activation (Zero-Password-Visibility Policy)',
+        instructions: `Login Mobile: +91 ${cleanedPhone} | OTP Email: ${sEmail.trim()} | Instruct them to open Portal -> Activate Account and verify their 6-digit Gmail OTP to create their own password.`,
+      });
       setSFullName('');
       setSEmail('');
       setSPhone('');
-      showToast(`Created ${sRole.replace('_', ' ')} account for ${res.staff.displayName}.`);
+      showToast(`Pre-registered ${sRole.replace('_', ' ')} account for ${res.staff.displayName}.`);
       await loadData();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to create staff account.');
@@ -306,7 +301,34 @@ export const AdminPasswordRecoveryPanel: React.FC = () => {
         </button>
       </div>
 
-      {/* Ephemeral one-time link banner shown ONLY in memory immediately after issue */}
+      {preRegisteredNotice && (
+        <div className="rounded-xl bg-success-container/35 border border-success/40 p-4 space-y-2 text-xs">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <p className="font-title text-sm font-bold text-light-primary">{preRegisteredNotice.title}</p>
+              <p className="text-[11px] font-semibold text-on-success-container">{preRegisteredNotice.subtitle}</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setPreRegisteredNotice(null)}
+              className="text-light-outline hover:text-light-primary cursor-pointer"
+              aria-label="Dismiss activation instructions"
+            >
+              <span className="material-symbols-outlined text-base">close</span>
+            </button>
+          </div>
+          <p className="text-[11px] text-light-on-surface">{preRegisteredNotice.instructions}</p>
+          <button
+            type="button"
+            onClick={() => copyText(preRegisteredNotice.instructions, 'Activation instructions')}
+            className="px-3 min-h-[34px] rounded-lg bg-light-primary text-light-on-primary font-label font-semibold cursor-pointer"
+          >
+            Copy Activation Instructions
+          </button>
+        </div>
+      )}
+
+      {/* Ephemeral one-time link banner shown ONLY in memory immediately after admin-assisted reset approval */}
       {issuedSecretLink && (
         <div className="rounded-xl bg-light-primary-container/35 border border-light-secondary/50 p-4 space-y-2.5 text-xs">
           <div className="flex items-start justify-between gap-2">
@@ -447,16 +469,17 @@ export const AdminPasswordRecoveryPanel: React.FC = () => {
           >
             <div>
               <h3 className="font-title text-sm font-bold text-light-primary">
-                Onboard Faculty Account (Passwordless Invite)
+                Pre-Register Faculty Account (Gmail OTP Activation)
               </h3>
               <p className="text-[11px] text-light-on-surface-variant">
-                No password field here by design — teachers choose their own Argon2id password via a 24-hour setup link.
+                No password field here by design — faculty activate their own Argon2id password via a 6-digit Gmail OTP.
               </p>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <input
                 type="text"
+                required
                 value={tFullName}
                 onChange={(e) => setTFullName(e.target.value)}
                 placeholder="Faculty full name *"
@@ -471,18 +494,20 @@ export const AdminPasswordRecoveryPanel: React.FC = () => {
               />
               <input
                 type="email"
+                required
                 value={tEmail}
                 onChange={(e) => setTEmail(e.target.value)}
-                placeholder="Faculty email"
+                placeholder="Faculty Gmail / Email (for OTP) *"
                 className="min-h-[38px] px-2.5 rounded-lg border border-light-outline-variant bg-light-surface-container-lowest"
               />
               <div className="flex gap-1.5">
                 <input
                   type="tel"
+                  required
                   maxLength={10}
                   value={tPhone}
                   onChange={(e) => setTPhone(e.target.value.replace(/\D/g, ''))}
-                  placeholder="+91 mobile (optional)"
+                  placeholder="+91 mobile (Login ID) *"
                   className="flex-1 min-h-[38px] px-2.5 rounded-lg border border-light-outline-variant bg-light-surface-container-lowest font-mono"
                 />
                 <select
@@ -529,7 +554,7 @@ export const AdminPasswordRecoveryPanel: React.FC = () => {
               disabled={creatingTeacher}
               className="w-full min-h-[40px] rounded-lg bg-light-primary text-light-on-primary font-label font-semibold hover:bg-light-secondary disabled:opacity-60 cursor-pointer"
             >
-              {creatingTeacher ? 'Creating Faculty Account...' : 'Create Faculty & Issue One-Time Setup Link'}
+              {creatingTeacher ? 'Pre-Registering Faculty...' : 'Pre-Register Faculty (Gmail OTP Activation)'}
             </button>
           </form>
 
@@ -540,7 +565,7 @@ export const AdminPasswordRecoveryPanel: React.FC = () => {
             </h3>
             {teachers.length === 0 ? (
               <p className="text-[11px] text-light-on-surface-variant">
-                No backend-provisioned faculty accounts yet. Use the form above to invite a teacher.
+                No backend-provisioned faculty accounts yet. Use the form above to pre-register a teacher.
               </p>
             ) : (
               <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
@@ -553,18 +578,22 @@ export const AdminPasswordRecoveryPanel: React.FC = () => {
                       <div>
                         <p className="font-bold text-light-primary">{t.displayName}</p>
                         <p className="text-[11px] text-light-on-surface-variant">
-                          {t.subject || 'Faculty'} • {t.branchId} • {t.email || t.phoneNumber}
+                          {t.subject || 'Faculty'} • {t.branchId} • {t.phoneNumber || t.email}
                         </p>
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
                         <span
                           className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
-                            t.hasPasswordSet
+                            t.activationStatus !== 'pending_activation' && t.hasPasswordSet
                               ? 'bg-success-container text-on-success-container'
                               : 'bg-warning-container text-on-warning-container'
                           }`}
                         >
-                          {t.hasPasswordSet ? 'Password Active' : 'Setup Pending'}
+                          {t.activationStatus === 'pending_activation'
+                            ? 'Pending Gmail OTP'
+                            : t.hasPasswordSet
+                            ? 'Password Active'
+                            : 'Setup Pending'}
                         </span>
                         <button
                           type="button"
@@ -643,6 +672,7 @@ export const AdminPasswordRecoveryPanel: React.FC = () => {
               </select>
               <input
                 type="text"
+                required
                 value={sFullName}
                 onChange={(e) => setSFullName(e.target.value)}
                 placeholder="Staff full name *"
@@ -650,34 +680,31 @@ export const AdminPasswordRecoveryPanel: React.FC = () => {
               />
               <input
                 type="email"
+                required
                 value={sEmail}
                 onChange={(e) => setSEmail(e.target.value)}
-                placeholder="Work email (e.g., allalpatti@eri.edu.in)"
+                placeholder="Email / Gmail (for OTP) *"
                 className="min-h-[38px] px-2.5 rounded-lg border border-light-outline-variant bg-light-surface-container-lowest"
               />
               <input
                 type="tel"
+                required
                 maxLength={10}
                 value={sPhone}
                 onChange={(e) => setSPhone(e.target.value.replace(/\D/g, ''))}
-                placeholder="+91 mobile (optional)"
-                className="min-h-[38px] px-2.5 rounded-lg border border-light-outline-variant bg-light-surface-container-lowest font-mono"
+                placeholder="+91 mobile (Login ID) *"
+                className="sm:col-span-2 min-h-[38px] px-2.5 rounded-lg border border-light-outline-variant bg-light-surface-container-lowest font-mono"
               />
-              <label className="flex items-center gap-2 px-2.5 min-h-[38px] rounded-lg border border-light-outline-variant/60 bg-light-surface-container-lowest cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={sIssueTemp}
-                  onChange={(e) => setSIssueTemp(e.target.checked)}
-                />
-                <span className="text-[11px] font-medium">Generate one-time temp password (must change on 1st login)</span>
-              </label>
             </div>
+            <p className="text-[11px] text-light-on-surface-variant">
+              Strict privacy: staff activate their own password via 6-digit Gmail OTP on first sign-in.
+            </p>
             <button
               type="submit"
               disabled={creatingStaff}
               className="w-full min-h-[40px] rounded-lg bg-light-primary text-light-on-primary font-label font-semibold hover:bg-light-secondary disabled:opacity-60 cursor-pointer"
             >
-              {creatingStaff ? 'Provisioning Staff...' : 'Provision Branch Staff Account'}
+              {creatingStaff ? 'Pre-Registering Staff...' : 'Pre-Register Branch Staff Account'}
             </button>
           </form>
 

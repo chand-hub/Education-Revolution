@@ -99,6 +99,69 @@ async function callCf(
   return onRequest(ctx);
 }
 
+interface CapturedResendEmail {
+  to: string[];
+  subject: string;
+  html: string;
+  otpCode: string | null;
+}
+
+async function activateCfAccountViaEmailOtp(
+  env: CloudflareEnv,
+  getEmails: () => CapturedResendEmail[],
+  params: { phoneNumber: string; countryCode?: string; email?: string; password: string; rememberMe?: boolean }
+) {
+  const beforeCount = getEmails().length;
+  const reqOtp = await callCf(env, 'POST', '/api/auth/activate/request-otp', {
+    body: {
+      phoneNumber: params.phoneNumber,
+      countryCode: params.countryCode || '+91',
+      email: params.email,
+    },
+  });
+  assert.equal(reqOtp.status, 200);
+  const reqData = (await reqOtp.json()) as { challengeId: string; sent: boolean; maskedEmail?: string };
+  assert.equal(reqData.sent, true);
+
+  const emails = getEmails();
+  assert.ok(emails.length > beforeCount, 'Expected Resend OTP email to be dispatched');
+  const otpCode = emails[emails.length - 1].otpCode;
+  assert.ok(otpCode && /^\d{6}$/.test(otpCode), 'Expected 6-digit OTP code in Resend email body');
+
+  const verRes = await callCf(env, 'POST', '/api/auth/activate/verify-otp', {
+    body: {
+      challengeId: reqData.challengeId,
+      phoneNumber: params.phoneNumber,
+      countryCode: params.countryCode || '+91',
+      otpCode,
+    },
+  });
+  assert.equal(verRes.status, 200);
+  const verData = (await verRes.json()) as { verified: boolean; verificationToken: string };
+  assert.equal(verData.verified, true);
+
+  const compRes = await callCf(env, 'POST', '/api/auth/activate/complete', {
+    body: {
+      verificationToken: verData.verificationToken,
+      phoneNumber: params.phoneNumber,
+      countryCode: params.countryCode || '+91',
+      password: params.password,
+      confirmPassword: params.password,
+      rememberMe: params.rememberMe,
+    },
+  });
+  assert.equal(compRes.status, 200);
+  const compCookie = compRes.headers.get('set-cookie') || '';
+  const compData = (await compRes.json()) as {
+    activated: boolean;
+    token: string;
+    csrfToken: string;
+    user: { uid: string; role: string; activationStatus?: string };
+  };
+  assert.equal(compData.activated, true);
+  return { ...compData, setCookie: compCookie };
+}
+
 describe('Cloudflare Pages Functions Backend Audit & Parity', () => {
   it('contains zero Node-only imports or process.env access inside /functions/', () => {
     const fnDir = path.resolve(process.cwd(), 'functions');
@@ -158,14 +221,16 @@ describe('Cloudflare Pages Functions Backend Audit & Parity', () => {
     assert.equal(await verifyExpressPassword('WrongPass@2026', edgeHash), false);
   });
 
-  it('runs D1 hardening migrations and supports Argon2id, PBKDF2 upgrade, CSRF, 410 OTP, teacher onboarding, admin recovery, Resend, WhatsApp, LiveKit, health probe, and D1 rate limiting', async () => {
+  it('runs D1 migrations 0001-0004 and supports Argon2id, PBKDF2 upgrade, CSRF, Email OTP activation & recovery, mobile+password login, Resend, WhatsApp, LiveKit, health probe, and D1 rate limiting', async () => {
     const db = createInMemoryD1();
     const migrationSql = fs.readFileSync(path.resolve(process.cwd(), 'migrations/0001_eri_schema.sql'), 'utf8');
     const hardeningSql = fs.readFileSync(path.resolve(process.cwd(), 'migrations/0002_auth_hardening.sql'), 'utf8');
     const masterUpgradeSql = fs.readFileSync(path.resolve(process.cwd(), 'migrations/0003_master_upgrade.sql'), 'utf8');
+    const emailOtpSql = fs.readFileSync(path.resolve(process.cwd(), 'migrations/0004_secure_email_otp_auth.sql'), 'utf8');
     await db.exec(migrationSql);
     await db.exec(hardeningSql);
     await db.exec(masterUpgradeSql);
+    await db.exec(emailOtpSql);
 
     // Ensure Argon2id on Edge Web Worker verifies cleanly in Express Node runtime too
     const edgeArgon = await hashPasswordArgon2id('ArgonEdgeParity@2026');
@@ -185,38 +250,32 @@ describe('Cloudflare Pages Functions Backend Audit & Parity', () => {
       LIVEKIT_API_KEY: 'LKCFKey',
       LIVEKIT_API_SECRET: 'LKCFSecret_SuperLong_2026',
       GEMINI_API_KEY: 'AIza_cf_secret_gemini',
-      TWILIO_ACCOUNT_SID: 'AC_CF_SID',
-      TWILIO_AUTH_TOKEN: 'CF_TWILIO_SECRET',
-      TWILIO_FROM_NUMBER: '+15005550006',
-      MSG91_AUTH_KEY: 'CF_MSG91_SECRET',
-      MSG91_TEMPLATE_ID: 'tmpl_cf',
       RAZORPAY_KEY_ID: 'rzp_cf_key',
       RAZORPAY_KEY_SECRET: 'CF_RZP_SECRET',
       RAZORPAY_WEBHOOK_SECRET: 'CF_RZP_WEBHOOK_SECRET',
     };
 
     const origFetch = globalThis.fetch;
+    const capturedEmails: CapturedResendEmail[] = [];
 
     try {
-      // 1. Capabilities confirm Zero OTP, Admin-Assisted Recovery, disabled Razorpay, and ready LiveKit & Resend
+      // 1. Capabilities confirm Resend Email OTP ONLY (no SMS OTP), Admin-Assisted fallback, disabled Razorpay, and ready LiveKit & Resend
       const capsRes = await callCf(env, 'GET', '/api/auth/capabilities');
       assert.equal(capsRes.status, 200);
-      const caps = (await capsRes.json()) as {
-        otpAuthDisabled: boolean;
-        adminAssistedResetEnabled: boolean;
-        smsOtpConfigured: boolean;
-        razorpayEnabled: boolean;
-        livekitEnabled: boolean;
-        emailNotificationsConfigured: boolean;
-      };
-      assert.equal(caps.otpAuthDisabled, true);
+      const caps = (await capsRes.json()) as Record<string, unknown>;
+      assert.equal(caps.emailOtpEnabled, true);
+      assert.equal(caps.emailOtpConfigured, true);
+      assert.deepEqual(caps.emailOtpPurposeOnly, ['activation', 'password_recovery']);
+      assert.equal(caps.publicStudentSelfRegistrationDisabled, true);
       assert.equal(caps.adminAssistedResetEnabled, true);
-      assert.equal(caps.smsOtpConfigured, false);
       assert.equal(caps.razorpayEnabled, false);
       assert.equal(caps.livekitEnabled, true);
       assert.equal(caps.emailNotificationsConfigured, true);
+      assert.ok(!('smsOtpConfigured' in caps));
+      assert.ok(!('twilioEnabled' in caps));
+      assert.ok(!('msg91Enabled' in caps));
 
-      // Legacy OTP routes permanently disabled (410 Gone)
+      // Legacy SMS OTP routes permanently disabled (410 Gone)
       const otpDisabledRes = await callCf(env, 'POST', '/api/auth/student/send-otp', {
         body: { phoneNumber: '9876543210', countryCode: '+91', purpose: 'student_register' },
       });
@@ -258,13 +317,30 @@ describe('Cloudflare Pages Functions Backend Audit & Parity', () => {
         .first<{ password_hash: string }>();
       assert.ok(adminHashRow?.password_hash.startsWith('$argon2id$'));
 
-      // 3. Direct student password registration (no OTP), CSRF enforcement, change-password & PBKDF2 upgrade
-      globalThis.fetch = (async (input: RequestInfo | URL) => {
+      // 3. Install mocked outbound fetch capturing Resend Email OTP payloads
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         if (url === 'https://api.resend.com/domains') {
           return new Response(JSON.stringify({ data: [{ name: 'eri.edu.in', status: 'verified' }] }), { status: 200 });
         }
         if (url === 'https://api.resend.com/emails') {
+          let payload: { to?: string[]; subject?: string; html?: string; text?: string } = {};
+          try {
+            if (typeof init?.body === 'string') payload = JSON.parse(init.body);
+          } catch {
+            // ignore
+          }
+          const bodyStr = `${payload.text || ''}\n${payload.subject || ''}\n${payload.html || ''}`;
+          const otpMatch =
+            (payload.text || '').match(/Verification Code:\s*(\d{6})/) ||
+            (payload.subject || '').match(/OTP:\s*(\d{6})/) ||
+            (payload.html || '').match(/>\s*(\d{6})\s*</);
+          capturedEmails.push({
+            to: Array.isArray(payload.to) ? payload.to : [],
+            subject: String(payload.subject || ''),
+            html: bodyStr,
+            otpCode: otpMatch ? otpMatch[1] : null,
+          });
           return new Response(JSON.stringify({ id: 're_cf_msg_101' }), { status: 200 });
         }
         if (url.startsWith('https://graph.facebook.com/v21.0/9988776655?')) {
@@ -285,27 +361,64 @@ describe('Cloudflare Pages Functions Backend Audit & Parity', () => {
         if (url === 'https://api.razorpay.com/v1/orders') {
           return new Response(JSON.stringify({ id: 'order_cf_555', amount: 150000, currency: 'INR' }), { status: 200 });
         }
-        return origFetch(input);
+        return origFetch(input, init);
       }) as typeof fetch;
 
-      const regRes = await callCf(env, 'POST', '/api/auth/student/register', {
+      // Public self-registration is permanently closed (403 SELF_REGISTRATION_DISABLED)
+      const selfRegBlocked = await callCf(env, 'POST', '/api/auth/student/register', {
+        body: { fullName: 'Blocked SelfReg', phoneNumber: '9876543210', password: 'EdgePass@2026' },
+      });
+      assert.equal(selfRegBlocked.status, 403);
+      assert.equal(((await selfRegBlocked.json()) as { code: string }).code, 'SELF_REGISTRATION_DISABLED');
+
+      // Admin pre-registers Priya without temporary password -> First-Time Gmail OTP activation -> 7-day Remember Me session
+      const priyaPreReg = await callCf(env, 'POST', '/api/admin/students', {
+        headers: { Authorization: `Bearer ${setupJson.token}` },
         body: {
           fullName: 'Priya Edge Student',
           phoneNumber: '9876543210',
           countryCode: '+91',
+          email: 'priya.edge@gmail.com',
+          admissionNumber: 'ERI-ADM-EDGE1',
           guardianName: 'Ramesh Kumar',
           classId: 'Class 12',
           subject: 'Biology',
           branchId: 'sobhan',
-          password: 'EdgePass@2026',
-          confirmPassword: 'EdgePass@2026',
         },
       });
-      assert.equal(regRes.status, 201);
-      const regText = await regRes.text();
-      assert.ok(!regText.includes('password_hash'));
-      assert.ok(!regText.includes('EdgePass@2026'));
-      const regJson = JSON.parse(regText) as { token: string; csrfToken: string; user: { uid: string } };
+      assert.equal(priyaPreReg.status, 201);
+      const priyaText = await priyaPreReg.text();
+      assert.ok(!priyaText.includes('password_hash'));
+      assert.ok(!priyaText.includes('temporaryPassword'));
+      const priyaPreJson = JSON.parse(priyaText) as {
+        studentId: string;
+        admissionNumber: string;
+        activationStatus: string;
+      };
+      assert.equal(priyaPreJson.admissionNumber, 'ERI-ADM-EDGE1');
+      assert.equal(priyaPreJson.activationStatus, 'pending_activation');
+
+      // Login before first-time activation blocked 403 ACCOUNT_PENDING_ACTIVATION
+      const preActLogin = await callCf(env, 'POST', '/api/auth/login', {
+        body: { phoneNumber: '9876543210', countryCode: '+91', password: 'EdgePass@2026' },
+      });
+      assert.equal(preActLogin.status, 403);
+      assert.equal(((await preActLogin.json()) as { code: string }).code, 'ACCOUNT_PENDING_ACTIVATION');
+
+      // Complete activation via Resend Gmail OTP & verify 60s resend cooldown
+      const regJson = await activateCfAccountViaEmailOtp(env, () => capturedEmails, {
+        phoneNumber: '9876543210',
+        countryCode: '+91',
+        email: 'priya.edge@gmail.com',
+        password: 'EdgePass@2026',
+        rememberMe: true,
+      });
+      assert.ok(regJson.setCookie.includes('Max-Age=604800'), 'Remember me must issue 7-day cookie');
+      await new Promise((r) => setTimeout(r, 15));
+      assert.ok(
+        capturedEmails.some((e) => e.to.includes('priya.edge@gmail.com') && e.html.toLowerCase().includes('activated')),
+        'Expected Resend security confirmation email after activation'
+      );
 
       // Cookie-based change-password without CSRF fails 403; with CSRF succeeds 200 & revokes old token
       const stuCookieHeader = `eri_session=${encodeURIComponent(regJson.token)}; eri_csrf=${encodeURIComponent(regJson.csrfToken)}`;
@@ -377,31 +490,41 @@ describe('Cloudflare Pages Functions Backend Audit & Parity', () => {
       });
       assert.equal(lockedRes.status, 429);
 
-      // Passwordless teacher creation + onboarding + branch-scoped roster
+      // Passwordless teacher pre-registration + Gmail OTP activation + branch-scoped roster
       const badTeacher = await callCf(env, 'POST', '/api/admin/teachers', {
         headers: { Authorization: `Bearer ${setupJson.token}` },
-        body: { fullName: 'Faculty Bad', email: 'bad.faculty@eri.edu.in', password: 'NeverSetByAdmin@1' },
+        body: {
+          fullName: 'Faculty Bad',
+          phoneNumber: '9811199999',
+          email: 'bad.faculty@eri.edu.in',
+          password: 'NeverSetByAdmin@1',
+        },
       });
       assert.equal(badTeacher.status, 400);
 
       const goodTeacher = await callCf(env, 'POST', '/api/admin/teachers', {
         headers: { Authorization: `Bearer ${setupJson.token}` },
-        body: { fullName: 'Faculty Edge', email: 'faculty.edge@eri.edu.in', branchId: 'sobhan', subject: 'Biology' },
-      });
-      assert.equal(goodTeacher.status, 201);
-      const tCreated = (await goodTeacher.json()) as { onboardingToken: string };
-
-      const tComplete = await callCf(env, 'POST', '/api/auth/password-reset/complete', {
         body: {
-          resetToken: tCreated.onboardingToken,
-          newPassword: 'FacultyEdgePass@2026',
-          confirmPassword: 'FacultyEdgePass@2026',
+          fullName: 'Faculty Edge',
+          phoneNumber: '9811122334',
+          email: 'faculty.edge@eri.edu.in',
+          branchId: 'sobhan',
+          subject: 'Biology',
         },
       });
-      assert.equal(tComplete.status, 200);
+      assert.equal(goodTeacher.status, 201);
+      const tCreatedText = await goodTeacher.text();
+      assert.ok(!tCreatedText.includes('onboardingToken'));
+      assert.ok(!tCreatedText.includes('temporaryPassword'));
+
+      await activateCfAccountViaEmailOtp(env, () => capturedEmails, {
+        phoneNumber: '9811122334',
+        countryCode: '+91',
+        password: 'FacultyEdgePass@2026',
+      });
 
       const tLogin = await callCf(env, 'POST', '/api/auth/teacher/login', {
-        body: { identifier: 'faculty.edge@eri.edu.in', password: 'FacultyEdgePass@2026' },
+        body: { phoneNumber: '9811122334', countryCode: '+91', password: 'FacultyEdgePass@2026' },
       });
       assert.equal(tLogin.status, 200);
       const tToken = ((await tLogin.json()) as { token: string }).token;
@@ -414,7 +537,42 @@ describe('Cloudflare Pages Functions Backend Audit & Parity', () => {
       assert.ok(!tRosterText.includes('password_hash'));
       assert.ok(!tRosterText.includes('+919876543210'));
 
-      // Admin-assisted password reset request -> approve -> complete
+      // Forgot Password via Resend Gmail OTP (with 60s cooldown, wrong-OTP attempt tracking & session revocation)
+      const forgotReq = await callCf(env, 'POST', '/api/auth/forgot-password/request-otp', {
+        body: { phoneNumber: '9876543210', countryCode: '+91' },
+      });
+      assert.equal(forgotReq.status, 200);
+      const forgotReqJson = (await forgotReq.json()) as { challengeId: string; sent: boolean; maskedEmail?: string };
+      assert.equal(forgotReqJson.sent, true);
+      assert.ok(forgotReqJson.maskedEmail?.includes('@'));
+      const forgotOtp = capturedEmails[capturedEmails.length - 1].otpCode!;
+      assert.ok(/^\d{6}$/.test(forgotOtp));
+
+      // Resend cooldown enforced (429 Retry-After)
+      const forgotCooldown = await callCf(env, 'POST', '/api/auth/forgot-password/request-otp', {
+        body: { phoneNumber: '9876543210', countryCode: '+91' },
+      });
+      assert.equal(forgotCooldown.status, 429);
+
+      // Verify OTP & reset password
+      const forgotVerify = await callCf(env, 'POST', '/api/auth/forgot-password/verify-otp', {
+        body: { challengeId: forgotReqJson.challengeId, phoneNumber: '9876543210', countryCode: '+91', otpCode: forgotOtp },
+      });
+      assert.equal(forgotVerify.status, 200);
+      const resetTok = ((await forgotVerify.json()) as { resetToken: string }).resetToken;
+
+      const forgotReset = await callCf(env, 'POST', '/api/auth/forgot-password/reset', {
+        body: {
+          resetToken: resetTok,
+          phoneNumber: '9876543210',
+          countryCode: '+91',
+          newPassword: 'EdgeOtpRecovered@2026',
+          confirmPassword: 'EdgeOtpRecovered@2026',
+        },
+      });
+      assert.equal(forgotReset.status, 200);
+
+      // Also test Admin-assisted password reset queue fallback -> approve -> complete
       const reqReset = await callCf(env, 'POST', '/api/auth/password-reset/request', {
         body: { identifier: '9876543210', countryCode: '+91', note: 'Parent phone verified' },
       });
@@ -458,7 +616,7 @@ describe('Cloudflare Pages Functions Backend Audit & Parity', () => {
       assert.equal(freshStuLogin.status, 200);
       const freshStuToken = ((await freshStuLogin.json()) as { token: string }).token;
 
-      // 4. Admin health probe verifies all services without leaking secrets
+      // 4. Admin health probe verifies active integrations (without Twilio/MSG91) and zero secret leaks
       assert.equal(
         (
           await callCf(env, 'POST', '/api/admin/integrations/health/probe', {
@@ -473,13 +631,13 @@ describe('Cloudflare Pages Functions Backend Audit & Parity', () => {
       });
       assert.equal(probeRes.status, 200);
       const probeText = await probeRes.text();
+      assert.ok(!probeText.toLowerCase().includes('twilio'), 'Health response must not contain removed Twilio');
+      assert.ok(!probeText.toLowerCase().includes('msg91'), 'Health response must not contain removed MSG91');
       for (const secret of [
         're_cf_secret_key',
         'EAAG_cf_secret_wa_token',
         'LKCFSecret_SuperLong_2026',
         'AIza_cf_secret_gemini',
-        'CF_TWILIO_SECRET',
-        'CF_MSG91_SECRET',
         'CF_RZP_SECRET',
         'CF_RZP_WEBHOOK_SECRET',
       ]) {
@@ -597,44 +755,51 @@ describe('Cloudflare Pages Functions Backend Audit & Parity', () => {
         .first<{ hits_json: string }>();
       assert.equal(JSON.parse(rateRow?.hits_json || '[]').length, 5);
 
-      // 9. Master Upgrade Phase 1 D1 parity: branch_manager, temp password enforcement, safe backup, 13-module feature flags
+      // 9. Master Upgrade Phase 1 D1 parity: branch_manager pre-registration + Gmail OTP activation, safe backup, 13-module feature flags
+      const badMgrIssueTemp = await callCf(env, 'POST', '/api/admin/staff', {
+        headers: { Authorization: `Bearer ${setupJson.token}` },
+        body: {
+          role: 'branch_manager',
+          fullName: 'Bad Temp Manager',
+          phoneNumber: '9822200000',
+          email: 'bad.temp.mgr@eri.edu.in',
+          branchId: 'allalpatti',
+          issueTemporaryPassword: true,
+        },
+      });
+      assert.equal(badMgrIssueTemp.status, 400);
+
       const mgrCreateRes = await callCf(env, 'POST', '/api/admin/staff', {
         headers: { Authorization: `Bearer ${setupJson.token}` },
         body: {
           role: 'branch_manager',
           fullName: 'Allalpatti CF Manager',
+          phoneNumber: '9822233445',
           email: 'cf.manager@eri.edu.in',
           branchId: 'allalpatti',
-          issueTemporaryPassword: true,
         },
       });
       assert.equal(mgrCreateRes.status, 201);
       const mgrCreated = (await mgrCreateRes.json()) as {
-        temporaryPassword?: string;
-        staff: { mustChangePassword: boolean; role: string; branchId: string };
+        activationStatus: string;
+        staff: { role: string; branchId: string; activationStatus?: string };
       };
-      assert.ok(mgrCreated.temporaryPassword?.startsWith('Eri!'));
+      assert.ok(!('temporaryPassword' in mgrCreated));
+      assert.equal(mgrCreated.activationStatus, 'pending_activation');
       assert.equal(mgrCreated.staff.role, 'branch_manager');
       assert.equal(mgrCreated.staff.branchId, 'allalpatti');
-      assert.equal(mgrCreated.staff.mustChangePassword, true);
 
-      const mgrLoginRes = await callCf(env, 'POST', '/api/auth/admin/login', {
-        body: { identifier: 'cf.manager@eri.edu.in', password: mgrCreated.temporaryPassword },
+      await activateCfAccountViaEmailOtp(env, () => capturedEmails, {
+        phoneNumber: '9822233445',
+        countryCode: '+91',
+        password: 'CfManagerPass@2026',
+      });
+
+      const mgrLoginRes = await callCf(env, 'POST', '/api/auth/login', {
+        body: { phoneNumber: '9822233445', countryCode: '+91', password: 'CfManagerPass@2026', roleHint: 'admin' },
       });
       assert.equal(mgrLoginRes.status, 200);
-      const mgrLogin = (await mgrLoginRes.json()) as { token: string; user: { mustChangePassword: boolean } };
-      assert.equal(mgrLogin.user.mustChangePassword, true);
-
-      const mgrChangePwd = await callCf(env, 'POST', '/api/auth/change-password', {
-        headers: { Authorization: `Bearer ${mgrLogin.token}` },
-        body: {
-          currentPassword: mgrCreated.temporaryPassword,
-          newPassword: 'CfManagerPass@2026',
-          confirmPassword: 'CfManagerPass@2026',
-        },
-      });
-      assert.equal(mgrChangePwd.status, 200);
-      const mgrToken = ((await mgrChangePwd.json()) as { token: string }).token;
+      const mgrToken = ((await mgrLoginRes.json()) as { token: string }).token;
 
       // Sobhan student should not be visible or editable by Allalpatti manager
       const mgrStudentsRes = await callCf(env, 'GET', '/api/admin/students', {
@@ -719,6 +884,7 @@ describe('Cloudflare Pages Functions Backend Audit & Parity', () => {
         body: {
           fullName: 'CF Manual Scholar',
           phoneNumber: '9988003344',
+          email: 'cf.manual@gmail.com',
           branchId: 'sobhan',
           classId: 'Class 12',
           batchId: 'CF-Bio-1',
@@ -730,10 +896,13 @@ describe('Cloudflare Pages Functions Backend Audit & Parity', () => {
       assert.equal(cfManualStu.status, 201);
       const cfManualData = (await cfManualStu.json()) as {
         studentId: string;
-        temporaryPassword: string;
+        admissionNumber: string;
+        activationStatus: string;
         batchCapacityWarning: string | null;
       };
-      assert.ok(cfManualData.temporaryPassword.startsWith('Eri!'));
+      assert.ok(cfManualData.admissionNumber.startsWith('ERI-ADM-'));
+      assert.equal(cfManualData.activationStatus, 'pending_activation');
+      assert.ok(!('temporaryPassword' in cfManualData));
       assert.ok(cfManualData.batchCapacityWarning?.includes('CF-Bio-1'));
 
       const cfLedger = (await (
@@ -766,23 +935,27 @@ describe('Cloudflare Pages Functions Backend Audit & Parity', () => {
       assert.ok(cfAnJson.counts.totalStudents >= 2);
       assert.equal(cfAnJson.feeTotals.totalCollected, 3500);
 
-      const cfTeacher = (await (
-        await callCf(env, 'POST', '/api/admin/staff', {
-          headers: { Authorization: `Bearer ${setupJson.token}` },
-          body: {
-            role: 'teacher',
-            fullName: 'CF Faculty P3',
-            email: 'cf.teacher.p3@eri.edu.in',
-            subject: 'Biology',
-            branchId: 'sobhan',
-            issueTemporaryPassword: true,
-          },
-        })
-      ).json()) as { temporaryPassword: string };
+      const cfTeacherRes = await callCf(env, 'POST', '/api/admin/staff', {
+        headers: { Authorization: `Bearer ${setupJson.token}` },
+        body: {
+          role: 'teacher',
+          fullName: 'CF Faculty P3',
+          phoneNumber: '9833344556',
+          email: 'cf.teacher.p3@eri.edu.in',
+          subject: 'Biology',
+          branchId: 'sobhan',
+        },
+      });
+      assert.equal(cfTeacherRes.status, 201);
+      await activateCfAccountViaEmailOtp(env, () => capturedEmails, {
+        phoneNumber: '9833344556',
+        countryCode: '+91',
+        password: 'CfTeacherP3Pass@2026',
+      });
 
       const cfTLogin = (await (
         await callCf(env, 'POST', '/api/auth/teacher/login', {
-          body: { identifier: 'cf.teacher.p3@eri.edu.in', password: cfTeacher.temporaryPassword },
+          body: { phoneNumber: '9833344556', countryCode: '+91', password: 'CfTeacherP3Pass@2026' },
         })
       ).json()) as { token: string };
 
@@ -806,9 +979,15 @@ describe('Cloudflare Pages Functions Backend Audit & Parity', () => {
       });
       assert.equal(cfAttPost.status, 200);
 
+      await activateCfAccountViaEmailOtp(env, () => capturedEmails, {
+        phoneNumber: '9988003344',
+        countryCode: '+91',
+        password: 'CfManualStuPass@2026',
+      });
+
       const cfStuLogin = (await (
         await callCf(env, 'POST', '/api/auth/student/login', {
-          body: { phoneNumber: '9988003344', countryCode: '+91', password: cfManualData.temporaryPassword },
+          body: { phoneNumber: '9988003344', countryCode: '+91', password: 'CfManualStuPass@2026' },
         })
       ).json()) as { token: string };
 

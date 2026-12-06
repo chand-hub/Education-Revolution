@@ -8,17 +8,11 @@ Configure secrets in your hosting / AI Studio Secrets panel (never prefix secret
 - `SESSION_TTL_HOURS`: Session expiration window (default `24`).
 - `ERI_DB_PATH`: Optional custom filesystem path for the SQLite auth/notifications/admissions database (`data/eri_auth_erp.sqlite` by default).
 
-### Mobile OTP Providers (Twilio / MSG91) & Firebase Phone Auth
-- `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`: Enables server-side SMS OTP delivery (`/api/auth/student/send-otp`, `/api/auth/student/forgot-password`, `/api/auth/admin/forgot-password`).
-- `TWILIO_INTERNATIONAL_ENABLED`: Set `"true"` to permit non-`+91` OTP delivery when supported by your Twilio sender.
-- `TWILIO_ALLOWED_COUNTRIES`: Comma-separated list of allowed dialing codes (e.g., `+91,+971,+44,+65`).
-- `MSG91_AUTH_KEY`, `MSG91_TEMPLATE_ID`: Alternative Indian (`+91`) SMS OTP provider if Twilio is not configured.
-- **Firebase Phone Authentication Fallback**: When server SMS secrets are unset, ERI supports Firebase Phone Auth (`RecaptchaVerifier` + `signInWithPhoneNumber`) and verifies the resulting Firebase ID token server-side via `adminAuth.verifyIdToken()`. Enable **Phone** under Firebase Console → Authentication → Sign-in method if using this path.
-
-### Email Admin Alerts (Optional — Resend)
-- `RESEND_API_KEY`: Enables automated admin email alerts when new enquiries or student registrations arrive.
-- `NOTIFY_FROM_EMAIL`: Verified sender address for Resend.
-- `ADMIN_ALERT_EMAIL`: Destination administrator inbox for alerts.
+### Email OTP (Activation & Password Recovery) & Admin Alerts (Resend)
+- `RESEND_API_KEY`: Enables Resend transactional emails for 6-digit Gmail/Email OTP (First-Time Account Activation & Forgot Password recovery), password-change security alerts, and automated admin admission/enquiry notifications.
+- `NOTIFY_FROM_EMAIL`: Verified sender address for Resend (e.g., `ERI Admissions <no-reply@your-verified-domain.com>`).
+- `ADMIN_ALERT_EMAIL`: Destination administrator inbox for enquiry/registration alerts.
+- Normal daily login uses Registered Mobile Number + Personal Password without requiring an OTP.
 
 ### AI, Live Studio & Messaging
 - `GEMINI_API_KEY`: Enables teacher PDF/topic AI question generation (`/api/ai/generate-questions`) and student adaptive learning recommendations (`/api/ai/adaptive-recommendations`).

@@ -77,6 +77,7 @@ export const StudentManagement: React.FC = () => {
   const [addBusy, setAddBusy] = useState(false);
   const [newName, setNewName] = useState('');
   const [newGuardian, setNewGuardian] = useState('');
+  const [newAdmissionNumber, setNewAdmissionNumber] = useState('');
   const [newPhone, setNewPhone] = useState('');
   const [newEmail, setNewEmail] = useState('');
   const [newBranchId, setNewBranchId] = useState<BranchId>(defaultBranchId);
@@ -96,8 +97,10 @@ export const StudentManagement: React.FC = () => {
 
   const [credentialReveal, setCredentialReveal] = useState<{
     studentId: string;
+    admissionNumber?: string | null;
     fullName: string;
-    temporaryPassword: string;
+    phoneNumber: string;
+    email: string;
     batchCapacityWarning?: string | null;
   } | null>(null);
 
@@ -221,8 +224,8 @@ export const StudentManagement: React.FC = () => {
 
   const handleAddStudentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newName.trim() || (!newPhone.trim() && !newEmail.trim())) {
-      showToast('Enter student name and either mobile number or email.');
+    if (!newName.trim() || !newPhone.trim() || !newEmail.trim()) {
+      showToast('Enter student full name, registered mobile number, and email address (required for Gmail OTP activation).');
       return;
     }
     setAddBusy(true);
@@ -231,8 +234,9 @@ export const StudentManagement: React.FC = () => {
       const res = await createStudent({
         fullName: newName.trim(),
         guardianName: newGuardian.trim() || 'Parent / Guardian',
-        phoneNumber: newPhone.trim() || undefined,
-        email: newEmail.trim() || undefined,
+        admissionNumber: newAdmissionNumber.trim() || undefined,
+        phoneNumber: newPhone.trim(),
+        email: newEmail.trim(),
         branchId: newBranchId,
         classId: newClass,
         batchId: newBatch,
@@ -252,18 +256,21 @@ export const StudentManagement: React.FC = () => {
       setShowAddModal(false);
       setCredentialReveal({
         studentId: res.studentId,
+        admissionNumber: res.admissionNumber,
         fullName: newName.trim(),
-        temporaryPassword: res.temporaryPassword,
+        phoneNumber: newPhone.trim(),
+        email: newEmail.trim(),
         batchCapacityWarning: res.batchCapacityWarning,
       });
       setNewName('');
       setNewGuardian('');
+      setNewAdmissionNumber('');
       setNewPhone('');
       setNewEmail('');
       setNewDiscountAmount('0');
       setNewDiscountReason('');
       setNewPaidAmount('0');
-      showToast(`Enrolled ${res.studentId}.`);
+      showToast(`Pre-registered ${res.studentId} (Pending Gmail OTP Activation).`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to create student.');
     } finally {
@@ -686,6 +693,11 @@ export const StudentManagement: React.FC = () => {
                             <span className="px-2 py-0.5 rounded-full bg-light-surface-container font-label text-[10px] font-semibold text-light-primary">
                               {s.admissionStatus || 'Admitted'}
                             </span>
+                            {s.activationStatus === 'pending_activation' && (
+                              <span className="mt-1 inline-block px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 font-label text-[10px] font-semibold">
+                                Pending Gmail OTP
+                              </span>
+                            )}
                           </td>
                           <td className="py-3">
                             <span
@@ -727,10 +739,18 @@ export const StudentManagement: React.FC = () => {
                     <h2 className="font-title text-base font-bold text-light-primary truncate">
                       {selectedStudent.name}
                     </h2>
-                    <p className="font-mono text-xs text-light-secondary">{selectedStudent.rollNo}</p>
+                    <p className="font-mono text-xs text-light-secondary">
+                      {selectedStudent.rollNo}
+                      {selectedStudent.admissionNumber ? ` • ${selectedStudent.admissionNumber}` : ''}
+                    </p>
                     <p className="text-xs text-light-on-surface-variant">
                       {selectedStudent.classLevel} • {selectedStudent.batch}
                     </p>
+                    {selectedStudent.activationStatus === 'pending_activation' && (
+                      <span className="mt-1 inline-block px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 font-label text-[10px] font-semibold">
+                        Pending First-Time Gmail OTP Activation
+                      </span>
+                    )}
                   </div>
                 </div>
 
@@ -1401,9 +1421,9 @@ export const StudentManagement: React.FC = () => {
           <div className="w-full max-w-xl rounded-2xl bg-light-surface-container-lowest p-6 space-y-4 shadow-xl my-8">
             <div className="flex items-center justify-between">
               <div>
-                <h3 className="font-display text-lg text-light-primary">Manual Student Onboarding</h3>
+                <h3 className="font-display text-lg text-light-primary">Pre-Register &amp; Enroll Student</h3>
                 <p className="text-xs text-light-on-surface-variant">
-                  Server generates a secure one-time temporary password; student sets their own password on first login.
+                  Zero-password-visibility policy: students activate their own personal password via a 6-digit Gmail OTP on first sign-in.
                 </p>
               </div>
               <button
@@ -1438,23 +1458,35 @@ export const StudentManagement: React.FC = () => {
                   />
                 </div>
                 <div>
-                  <label className="block font-semibold mb-1">Mobile Number</label>
+                  <label className="block font-semibold mb-1">Mobile Number (+91 / Login ID) *</label>
                   <input
                     type="tel"
+                    required
                     value={newPhone}
                     onChange={(e) => setNewPhone(e.target.value)}
                     placeholder="+91 98352..."
-                    className="w-full min-h-[40px] px-3 rounded-lg border border-light-outline-variant"
+                    className="w-full min-h-[40px] px-3 rounded-lg border border-light-outline-variant font-mono"
                   />
                 </div>
                 <div>
-                  <label className="block font-semibold mb-1">Email Address</label>
+                  <label className="block font-semibold mb-1">Email / Gmail Address (for OTP) *</label>
                   <input
                     type="email"
+                    required
                     value={newEmail}
                     onChange={(e) => setNewEmail(e.target.value)}
-                    placeholder="student@example.com"
+                    placeholder="student@gmail.com"
                     className="w-full min-h-[40px] px-3 rounded-lg border border-light-outline-variant"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block font-semibold mb-1">Admission Number (Optional — Auto-generated if blank)</label>
+                  <input
+                    type="text"
+                    value={newAdmissionNumber}
+                    onChange={(e) => setNewAdmissionNumber(e.target.value)}
+                    placeholder="e.g., ERI-ADM-2026-0142 (leave blank to auto-assign)"
+                    className="w-full min-h-[40px] px-3 rounded-lg border border-light-outline-variant font-mono"
                   />
                 </div>
                 <div>
@@ -1653,25 +1685,37 @@ export const StudentManagement: React.FC = () => {
         </div>
       )}
 
-      {/* 2. One-Time Temporary Password Reveal Modal */}
+      {/* 2. Student Pre-Registration Confirmation Modal (Zero Password Visibility) */}
       {credentialReveal && (
         <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
           <div className="w-full max-w-md rounded-2xl bg-light-surface-container-lowest p-6 space-y-4 shadow-xl">
-            <h3 className="font-display text-lg text-light-primary">Student Enrolled — Temporary Credentials</h3>
+            <h3 className="font-display text-lg text-light-primary">
+              Student Pre-Registered — Pending Gmail OTP Activation
+            </h3>
             <p className="text-xs text-light-on-surface-variant">
-              Share these login details securely with <strong>{credentialReveal.fullName}</strong> ({credentialReveal.studentId}).
-              For privacy, this temporary password is shown <strong>once only</strong> and cannot be retrieved later.
+              <strong>{credentialReveal.fullName}</strong> has been enrolled. In accordance with ERI strict password
+              privacy, no password was generated by administration. Ask the student to open{' '}
+              <span className="font-mono font-semibold text-light-primary">Portal → Activate Account</span> and verify
+              their 6-digit Gmail OTP to set their own personal password.
             </p>
-            <div className="rounded-xl bg-light-surface p-4 border border-light-outline-variant space-y-2">
-              <div className="flex justify-between text-xs">
+            <div className="rounded-xl bg-light-surface p-4 border border-light-outline-variant space-y-2 text-xs">
+              <div className="flex justify-between">
                 <span className="text-light-on-surface-variant">Student ID</span>
                 <span className="font-mono font-bold text-light-primary">{credentialReveal.studentId}</span>
               </div>
-              <div className="flex justify-between items-center text-xs">
-                <span className="text-light-on-surface-variant">One-Time Password</span>
-                <span className="font-mono font-bold text-sm px-2.5 py-1 rounded bg-amber-100 text-amber-950">
-                  {credentialReveal.temporaryPassword}
-                </span>
+              {credentialReveal.admissionNumber && (
+                <div className="flex justify-between">
+                  <span className="text-light-on-surface-variant">Admission Number</span>
+                  <span className="font-mono font-bold text-light-primary">{credentialReveal.admissionNumber}</span>
+                </div>
+              )}
+              <div className="flex justify-between">
+                <span className="text-light-on-surface-variant">Login Mobile</span>
+                <span className="font-mono font-semibold text-light-primary">{credentialReveal.phoneNumber}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-light-on-surface-variant">OTP Email</span>
+                <span className="font-mono font-semibold text-light-primary">{credentialReveal.email}</span>
               </div>
             </div>
             {credentialReveal.batchCapacityWarning && (
@@ -1685,16 +1729,18 @@ export const StudentManagement: React.FC = () => {
                 onClick={async () => {
                   try {
                     await navigator.clipboard.writeText(
-                      `ERI Login ID: ${credentialReveal.studentId} | Temporary Password: ${credentialReveal.temporaryPassword}`
+                      `ERI Student Portal Activation | Student ID: ${credentialReveal.studentId}${
+                        credentialReveal.admissionNumber ? ` | Admission No: ${credentialReveal.admissionNumber}` : ''
+                      } | Login Mobile: ${credentialReveal.phoneNumber} | Open /#/login -> Activate Account using 6-digit OTP sent to ${credentialReveal.email}`
                     );
-                    showToast('Copied one-time credentials.');
+                    showToast('Copied activation instructions.');
                   } catch {
-                    showToast('Copy failed — please note the password manually.');
+                    showToast('Copy failed — please share activation instructions manually.');
                   }
                 }}
                 className="px-4 min-h-[40px] rounded-lg border border-light-outline-variant text-xs font-semibold cursor-pointer"
               >
-                Copy Details
+                Copy Activation Instructions
               </button>
               <button
                 type="button"

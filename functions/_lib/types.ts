@@ -20,19 +20,7 @@ export interface CloudflareEnv {
   FIREBASE_PROJECT_ID?: string;
   CORS_ORIGIN?: string;
 
-  // Optional SMS OTP Providers (Disabled by default)
-  TWILIO_ENABLED?: string;
-  TWILIO_ACCOUNT_SID?: string;
-  TWILIO_AUTH_TOKEN?: string;
-  TWILIO_FROM_NUMBER?: string;
-  TWILIO_INTERNATIONAL_ENABLED?: string;
-  TWILIO_ALLOWED_COUNTRIES?: string;
-
-  MSG91_ENABLED?: string;
-  MSG91_AUTH_KEY?: string;
-  MSG91_TEMPLATE_ID?: string;
-
-  // Email Alerts (Resend)
+  // Email OTP & Alerts (Resend)
   RESEND_API_KEY?: string;
   NOTIFY_FROM_EMAIL?: string;
   ADMIN_ALERT_EMAIL?: string;
@@ -76,6 +64,7 @@ export type AdmissionStatusValue =
 export interface AuthAccountRow {
   uid: string;
   student_id: string | null;
+  admission_number?: string | null;
   full_name: string;
   phone_e164: string | null;
   country_code: string | null;
@@ -98,6 +87,8 @@ export interface AuthAccountRow {
   email_verified: number;
   admission_status: AdmissionStatusValue;
   account_status: 'active' | 'suspended';
+  activation_status?: 'pending_activation' | 'active' | 'suspended';
+  activated_at?: string | null;
   token_version: number;
   failed_login_attempts?: number;
   last_failed_login_at?: string | null;
@@ -127,7 +118,16 @@ export interface PasswordResetRequestRow {
 export interface OtpChallengeRow {
   challenge_id: string;
   phone_e164: string;
-  purpose: 'admin_reset' | 'student_register' | 'student_reset';
+  target_uid?: string | null;
+  email?: string | null;
+  ip_hash?: string | null;
+  purpose:
+    | 'admin_reset'
+    | 'student_register'
+    | 'student_reset'
+    | 'student_activate'
+    | 'teacher_activate'
+    | 'forgot_password';
   code_hash: string;
   provider: string;
   attempts: number;
@@ -135,6 +135,7 @@ export interface OtpChallengeRow {
   verified: number;
   verification_token: string | null;
   used: number;
+  resend_available_at?: number | null;
   expires_at: number;
   created_at: number;
 }
@@ -176,9 +177,7 @@ export interface IntegrationHealthServiceCheck {
     | 'whatsapp'
     | 'livekit'
     | 'razorpay'
-    | 'gemini'
-    | 'twilio'
-    | 'msg91';
+    | 'gemini';
   name: string;
   required: boolean;
   enabled: boolean;

@@ -168,6 +168,10 @@ export function computeLockoutDurationMs(failedAttempts: number): number {
   return 15 * 60 * 1000;
 }
 
+export function generateNumericOtp(): string {
+  return String(crypto.randomInt(100000, 1000000));
+}
+
 export function generateResetToken(): string {
   return crypto.randomBytes(32).toString('base64url');
 }
@@ -336,140 +340,8 @@ export class SlidingWindowRateLimiter {
   }
 }
 
-export function getSmsProviderStatus(): {
-  configured: boolean;
-  provider: 'twilio' | 'msg91' | 'none';
-  internationalSupported: boolean;
-  allowedCountries: string[];
-  twilioEnabled: boolean;
-  twilioCredentialsPresent: boolean;
-  msg91Enabled: boolean;
-  msg91CredentialsPresent: boolean;
-} {
-  const twilioEnabled = process.env.TWILIO_ENABLED === 'true';
-  const twilioSid = process.env.TWILIO_ACCOUNT_SID?.trim();
-  const twilioToken = process.env.TWILIO_AUTH_TOKEN?.trim();
-  const twilioFrom = process.env.TWILIO_FROM_NUMBER?.trim();
-  const twilioCredentialsPresent = Boolean(twilioSid && twilioToken && twilioFrom);
-
-  const msg91Enabled = process.env.MSG91_ENABLED === 'true';
-  const msg91Key = process.env.MSG91_AUTH_KEY?.trim();
-  const msg91Tpl = process.env.MSG91_TEMPLATE_ID?.trim();
-  const msg91CredentialsPresent = Boolean(msg91Key && msg91Tpl);
-
-  if (twilioEnabled && twilioCredentialsPresent) {
-    const allowedRaw = process.env.TWILIO_ALLOWED_COUNTRIES?.trim() || '+91';
-    const allowedCountries = allowedRaw
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const internationalSupported =
-      process.env.TWILIO_INTERNATIONAL_ENABLED === 'true' ||
-      allowedCountries.some((c) => c !== '+91');
-    return {
-      configured: true,
-      provider: 'twilio',
-      internationalSupported,
-      allowedCountries,
-      twilioEnabled,
-      twilioCredentialsPresent,
-      msg91Enabled,
-      msg91CredentialsPresent,
-    };
-  }
-
-  if (msg91Enabled && msg91CredentialsPresent) {
-    return {
-      configured: true,
-      provider: 'msg91',
-      internationalSupported: false,
-      allowedCountries: ['+91'],
-      twilioEnabled,
-      twilioCredentialsPresent,
-      msg91Enabled,
-      msg91CredentialsPresent,
-    };
-  }
-
-  return {
-    configured: false,
-    provider: 'none',
-    internationalSupported: false,
-    allowedCountries: [],
-    twilioEnabled,
-    twilioCredentialsPresent,
-    msg91Enabled,
-    msg91CredentialsPresent,
-  };
-}
-
-export async function dispatchSmsOtp(
-  e164Phone: string,
-  countryCode: string,
-  otpCode: string
-): Promise<{ sent: boolean; provider: string; messageId?: string }> {
-  const status = getSmsProviderStatus();
-  if (!status.configured) {
-    throw new Error(
-      'Server SMS OTP providers (Twilio and MSG91) are disabled by default or not configured. Enable TWILIO_ENABLED="true" or MSG91_ENABLED="true" with credentials, or use Firebase Phone Authentication.'
-    );
-  }
-  if (
-    countryCode !== '+91' &&
-    (!status.internationalSupported ||
-      (!status.allowedCountries.includes('*') && !status.allowedCountries.includes(countryCode)))
-  ) {
-    throw new Error(
-      `International SMS OTP to ${countryCode} is not enabled on the current provider configuration. Use Gmail/Email Registration or enable international SMS coverage in TWILIO_ALLOWED_COUNTRIES.`
-    );
-  }
-
-  if (status.provider === 'twilio') {
-    const sid = process.env.TWILIO_ACCOUNT_SID!.trim();
-    const token = process.env.TWILIO_AUTH_TOKEN!.trim();
-    const from = process.env.TWILIO_FROM_NUMBER!.trim();
-    const auth = Buffer.from(`${sid}:${token}`).toString('base64');
-    const body = new URLSearchParams({
-      To: e164Phone,
-      From: from,
-      Body: `Your Education Revolution Institute (ERI) verification code is ${otpCode}. Valid for 5 minutes. Do not share this code.`,
-    });
-    const res = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Messages.json`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Basic ${auth}`,
-        'Content-Type': 'application/x-www-form-urlencoded',
-      },
-      body: body.toString(),
-    });
-    const json = (await res.json().catch(() => ({}))) as { sid?: string; message?: string };
-    if (!res.ok || !json.sid) {
-      throw new Error(`Twilio SMS dispatch failed (${res.status}): ${json.message || 'Provider rejected request'}`);
-    }
-    return { sent: true, provider: 'twilio', messageId: json.sid };
-  }
-
-  // MSG91 India OTP dispatch
-  const authKey = process.env.MSG91_AUTH_KEY!.trim();
-  const templateId = process.env.MSG91_TEMPLATE_ID!.trim();
-  const mobileNoPlus = e164Phone.replace(/^\+/, '');
-  const res = await fetch('https://control.msg91.com/api/v5/otp', {
-    method: 'POST',
-    headers: {
-      authkey: authKey,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      template_id: templateId,
-      mobile: mobileNoPlus,
-      otp: otpCode,
-    }),
-  });
-  const json = (await res.json().catch(() => ({}))) as { type?: string; request_id?: string; message?: string };
-  if (!res.ok || json.type === 'error') {
-    throw new Error(`MSG91 OTP dispatch failed (${res.status}): ${json.message || 'Provider rejected request'}`);
-  }
-  return { sent: true, provider: 'msg91', messageId: json.request_id };
+export function isEmailOtpConfigured(): boolean {
+  return Boolean(process.env.RESEND_API_KEY?.trim() && process.env.NOTIFY_FROM_EMAIL?.trim());
 }
 
 export function isEmailNotificationConfigured(): boolean {
@@ -480,10 +352,31 @@ export function isEmailNotificationConfigured(): boolean {
   );
 }
 
+export function maskEmailAddress(email: string | null | undefined): string {
+  if (!email) return '';
+  const trimmed = email.trim();
+  const atIdx = trimmed.indexOf('@');
+  if (atIdx <= 0) return '***';
+  const local = trimmed.slice(0, atIdx);
+  const domain = trimmed.slice(atIdx + 1);
+  const visible = local.length <= 2 ? local[0] : local.slice(0, 2);
+  return `${visible}***@${domain}`;
+}
+
+function escapeHtmlText(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 export async function sendResendEmail(params: {
   to: string[];
   subject: string;
   text: string;
+  html?: string;
 }): Promise<{ status: 'sent' | 'failed' | 'not_configured'; id?: string; error?: string }> {
   const apiKey = process.env.RESEND_API_KEY?.trim();
   const from = process.env.NOTIFY_FROM_EMAIL?.trim();
@@ -491,18 +384,22 @@ export async function sendResendEmail(params: {
     return { status: 'not_configured', error: 'RESEND_API_KEY, NOTIFY_FROM_EMAIL, or recipient email is unset.' };
   }
   try {
+    const payload: Record<string, unknown> = {
+      from,
+      to: params.to,
+      subject: params.subject,
+      text: params.text,
+    };
+    if (params.html) {
+      payload.html = params.html;
+    }
     const res = await fetch('https://api.resend.com/emails', {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${apiKey}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({
-        from,
-        to: params.to,
-        subject: params.subject,
-        text: params.text,
-      }),
+      body: JSON.stringify(payload),
     });
     const json = (await res.json().catch(() => ({}))) as { id?: string; message?: string; error?: { message?: string } };
     if (!res.ok || !json.id) {
@@ -515,6 +412,99 @@ export async function sendResendEmail(params: {
   } catch (err) {
     return { status: 'failed', error: err instanceof Error ? err.message : 'Resend network error' };
   }
+}
+
+export async function sendOtpEmail(params: {
+  toEmail: string;
+  recipientName: string;
+  otpCode: string;
+  purpose: 'activation' | 'password_recovery';
+  roleLabel?: string;
+}): Promise<{ status: 'sent' | 'failed' | 'not_configured'; id?: string; error?: string }> {
+  const safeName = params.recipientName?.trim() || 'ERI Member';
+  const roleDesc = params.roleLabel ? ` (${params.roleLabel})` : '';
+  const isActivation = params.purpose === 'activation';
+  const actionHeading = isActivation
+    ? 'First-Time Account Activation Code'
+    : 'Password Recovery Verification Code';
+  const subject = isActivation
+    ? `[ERI] Your Account Activation OTP: ${params.otpCode}`
+    : `[ERI] Your Password Recovery OTP: ${params.otpCode}`;
+  const intro = isActivation
+    ? `Use this 6-digit verification code to activate your Education Revolution Institute portal account${roleDesc} and create your personal password.`
+    : `We received a request to reset the password for your Education Revolution Institute account${roleDesc}. Enter this 6-digit code to continue.`;
+
+  const text = [
+    `Hello ${safeName},`,
+    '',
+    intro,
+    '',
+    `Verification Code: ${params.otpCode}`,
+    'Expires in: 5 minutes',
+    '',
+    'Security Notice: Never share this code with anyone, including ERI staff or administrators. If you did not request this, you can safely ignore this email.',
+    '',
+    'Education Revolution Institute (Darbhanga & Online)',
+  ].join('\n');
+
+  const html = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 520px; margin: 0 auto; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
+      <div style="background: #102a43; color: #ffffff; padding: 20px 24px;">
+        <p style="margin: 0; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; opacity: 0.85;">Education Revolution Institute</p>
+        <h1 style="margin: 6px 0 0; font-size: 18px; font-weight: 700;">${escapeHtmlText(actionHeading)}</h1>
+      </div>
+      <div style="padding: 24px; color: #1e293b; font-size: 14px; line-height: 1.6;">
+        <p style="margin-top: 0;">Hello <strong>${escapeHtmlText(safeName)}</strong>,</p>
+        <p>${escapeHtmlText(intro)}</p>
+        <div style="margin: 22px 0; padding: 16px; background: #f8fafc; border: 1px dashed #94a3b8; border-radius: 10px; text-align: center;">
+          <p style="margin: 0 0 6px; font-size: 11px; font-weight: 600; color: #475569; text-transform: uppercase; letter-spacing: 0.08em;">6-Digit One-Time Password</p>
+          <p style="margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 32px; font-weight: 800; letter-spacing: 0.25em; color: #0f172a;">${escapeHtmlText(params.otpCode)}</p>
+          <p style="margin: 8px 0 0; font-size: 12px; color: #64748b;">Valid for <strong>5 minutes</strong> · Single-use only</p>
+        </div>
+        <p style="font-size: 12px; color: #475569; background: #fffbeb; border-left: 3px solid #d97706; padding: 10px 12px; border-radius: 4px;">
+          <strong>Security reminder:</strong> Never share this code with anyone. No ERI staff member or administrator will ever ask for your password or OTP.
+        </p>
+      </div>
+    </div>
+  `.trim();
+
+  return sendResendEmail({
+    to: [params.toEmail.trim()],
+    subject,
+    text,
+    html,
+  });
+}
+
+export async function sendPasswordChangedSecurityEmail(params: {
+  toEmail: string;
+  recipientName: string;
+  purpose: 'activation' | 'password_reset' | 'password_change';
+}): Promise<void> {
+  const toEmail = params.toEmail?.trim();
+  if (!toEmail || !isEmailOtpConfigured()) return;
+  const safeName = params.recipientName?.trim() || 'ERI Member';
+  const actionLabel =
+    params.purpose === 'activation'
+      ? 'account was activated and personal password set'
+      : params.purpose === 'password_reset'
+      ? 'password was reset via email OTP verification'
+      : 'password was changed';
+  const subject = '[ERI Security] Your portal password was updated';
+  const text = `Hello ${safeName},\n\nYour Education Revolution Institute ${actionLabel} on ${new Date().toISOString()}.\nAll previous login sessions have been signed out for your protection.\n\nIf you did not authorize this change, contact your branch desk or email educationrevolution90@gmail.com immediately.`;
+  const html = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 520px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
+      <div style="background: #102a43; color: #ffffff; padding: 18px 24px;">
+        <h2 style="margin: 0; font-size: 16px;">Education Revolution Institute — Security Alert</h2>
+      </div>
+      <div style="padding: 20px 24px; color: #1e293b; font-size: 14px; line-height: 1.6;">
+        <p style="margin-top: 0;">Hello <strong>${escapeHtmlText(safeName)}</strong>,</p>
+        <p>Your Education Revolution Institute ${escapeHtmlText(actionLabel)}. For your security, existing active sessions have been revoked.</p>
+        <p style="font-size: 12px; color: #64748b;">If you did not perform this action, contact your branch office or email educationrevolution90@gmail.com immediately.</p>
+      </div>
+    </div>
+  `.trim();
+  await sendResendEmail({ to: [toEmail], subject, text, html });
 }
 
 export async function sendAdminAlertEmail(params: {
@@ -589,9 +579,7 @@ export interface ExpressHealthServiceCheck {
     | 'whatsapp'
     | 'livekit'
     | 'razorpay'
-    | 'gemini'
-    | 'twilio'
-    | 'msg91';
+    | 'gemini';
   name: string;
   required: boolean;
   enabled: boolean;
@@ -614,7 +602,6 @@ export async function runExpressIntegrationsHealthCheck(options: {
   services: ExpressHealthServiceCheck[];
 }> {
   const checkedAt = new Date().toISOString();
-  const sms = getSmsProviderStatus();
   const sessionSecretConfigured = Boolean(process.env.SESSION_SECRET?.trim() && process.env.SESSION_SECRET.trim().length >= 16);
   const resendHasKey = Boolean(process.env.RESEND_API_KEY?.trim());
   const resendComplete = isEmailNotificationConfigured();
@@ -907,61 +894,6 @@ export async function runExpressIntegrationsHealthCheck(options: {
     }
   }
   services.push(geminiCheck);
-
-  let twilioCheck: ExpressHealthServiceCheck = {
-    id: 'twilio',
-    name: 'Twilio SMS OTP (Optional)',
-    required: false,
-    enabled: sms.twilioEnabled,
-    configured: sms.twilioEnabled && sms.twilioCredentialsPresent,
-    operational: !sms.twilioEnabled ? 'disabled' : sms.twilioCredentialsPresent ? 'operational' : 'degraded',
-    checkedAt,
-    summary: !sms.twilioEnabled
-      ? 'Disabled by default (TWILIO_ENABLED != true)'
-      : sms.twilioCredentialsPresent
-      ? 'Enabled & credentials configured'
-      : 'TWILIO_ENABLED=true but credentials missing',
-  };
-  if (options.probeLive && sms.twilioEnabled && sms.twilioCredentialsPresent) {
-    const t0 = Date.now();
-    try {
-      const sid = process.env.TWILIO_ACCOUNT_SID!.trim();
-      const auth = Buffer.from(`${sid}:${process.env.TWILIO_AUTH_TOKEN!.trim()}`).toString('base64');
-      const res = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}.json`, {
-        headers: { Authorization: `Basic ${auth}` },
-      });
-      twilioCheck = {
-        ...twilioCheck,
-        operational: res.ok ? 'operational' : 'degraded',
-        summary: res.ok ? 'Twilio account API authenticated' : `Twilio returned HTTP ${res.status}`,
-        latencyMs: Date.now() - t0,
-      };
-    } catch (err) {
-      twilioCheck = {
-        ...twilioCheck,
-        operational: 'degraded',
-        summary: 'Twilio probe unreachable',
-        detail: err instanceof Error ? err.message : 'Network error',
-        latencyMs: Date.now() - t0,
-      };
-    }
-  }
-  services.push(twilioCheck);
-
-  services.push({
-    id: 'msg91',
-    name: 'MSG91 SMS OTP (Optional)',
-    required: false,
-    enabled: sms.msg91Enabled,
-    configured: sms.msg91Enabled && sms.msg91CredentialsPresent,
-    operational: !sms.msg91Enabled ? 'disabled' : sms.msg91CredentialsPresent ? 'operational' : 'degraded',
-    checkedAt,
-    summary: !sms.msg91Enabled
-      ? 'Disabled by default (MSG91_ENABLED != true)'
-      : sms.msg91CredentialsPresent
-      ? 'Enabled & template credentials configured'
-      : 'MSG91_ENABLED=true but MSG91_AUTH_KEY / TEMPLATE_ID missing',
-  });
 
   const hasCriticalDegradation = services.some((s) => s.required && s.operational !== 'operational');
   const hasEnabledDegradation = services.some((s) => s.enabled && s.operational === 'degraded');

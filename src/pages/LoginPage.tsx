@@ -9,36 +9,41 @@ import {
   loginWithGoogle,
 } from '../services/authService';
 import {
+  completeAccountActivation,
   completePasswordResetApi,
   fetchAdminStatus,
   loginAdminWithMobile,
   loginIndianStudent,
   loginInternationalStudent,
   loginTeacherWithPassword,
-  registerIndianStudent,
   registerInternationalStudent,
+  requestAccountActivationOtp,
+  requestForgotPasswordOtp,
   requestPasswordResetApi,
+  resetPasswordWithEmailOtp,
   setupSuperAdmin,
+  verifyAccountActivationOtp,
+  verifyForgotPasswordOtp,
 } from '../services/apiService';
-import { BranchId, CurriculumType } from '../types';
+import { CurriculumType } from '../types';
 
 type RoleTab = 'student' | 'teacher' | 'admin';
 type StudentTrack = 'indian' | 'international';
-type StudentMode = 'signin' | 'register' | 'forgot';
+type StudentMode = 'signin' | 'activate' | 'register' | 'forgot';
 type IntlMethod = 'email' | 'international_mobile';
 
 const ROLE_INFO: Record<RoleTab, { label: string; hint: string }> = {
   student: {
     label: 'Student',
-    hint: 'Indian (+91 Mobile + Password) & International (IGCSE / A-Level) Scholars',
+    hint: 'Mobile Number + Password Sign In • First-Time Activation & Recovery via Gmail OTP',
   },
   teacher: {
     label: 'Teacher',
-    hint: 'Authorized Faculty — Attendance, Assignments & Live Studio',
+    hint: 'Authorized Faculty — Mobile / Email + Password Sign In & Gmail OTP Activation',
   },
   admin: {
     label: 'Admin',
-    hint: 'Multi-Branch ERP — Super Admin (+91 ******5754) & Verified Staff',
+    hint: 'Multi-Branch ERP — Super Admin (+91 ******5754) & Branch Managers',
   },
 };
 
@@ -60,6 +65,16 @@ function extractResetTokenFromHash(): string {
   if (qIndex === -1) return '';
   const params = new URLSearchParams(hash.slice(qIndex + 1));
   return params.get('resetToken')?.trim() || '';
+}
+
+function getApiErrorCode(err: unknown): string {
+  if (err && typeof err === 'object' && 'payload' in err) {
+    const payload = (err as { payload?: unknown }).payload;
+    if (payload && typeof payload === 'object' && 'code' in payload) {
+      return String((payload as { code?: unknown }).code || '');
+    }
+  }
+  return '';
 }
 
 function evaluatePasswordStrength(pw: string): {
@@ -92,7 +107,6 @@ export const LoginPage: React.FC = () => {
     currentUser,
     setCurrentUser,
     signOut,
-    authCapabilities,
     setStudentCurriculum,
   } = useApp();
 
@@ -100,32 +114,58 @@ export const LoginPage: React.FC = () => {
   const [busy, setBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [infoNotice, setInfoNotice] = useState<string | null>(null);
+  const [pendingActivationPrompt, setPendingActivationPrompt] = useState<boolean>(false);
+  const [rememberMe, setRememberMe] = useState<boolean>(true);
 
   // Student track & mode
   const [studentTrack, setStudentTrack] = useState<StudentTrack>('indian');
-  const [studentMode, setStudentMode] = useState<StudentMode>(loginInitialMode || 'signin');
+  const [studentMode, setStudentMode] = useState<StudentMode>(() =>
+    loginInitialMode === 'register' ? 'activate' : 'signin'
+  );
 
   useEffect(() => {
-    setStudentMode(loginInitialMode || 'signin');
-  }, [loginInitialMode]);
+    setStudentMode((prev) => {
+      if (loginInitialMode === 'register') {
+        return studentTrack === 'international' ? 'register' : 'activate';
+      }
+      return prev === 'register' || prev === 'activate' ? 'signin' : loginInitialMode || 'signin';
+    });
+  }, [loginInitialMode, studentTrack]);
 
-  // Indian Student Login & Registration (3-step direct password wizard, no OTP)
-  const [regStep, setRegStep] = useState<1 | 2 | 3>(1);
-  const [stuFullName, setStuFullName] = useState('');
+  // Indian Student Sign-In State (Mobile + Password ONLY, no OTP on normal login)
   const [stuPhone, setStuPhone] = useState('');
-  const [stuEmail, setStuEmail] = useState('');
-  const [stuGuardian, setStuGuardian] = useState('');
-  const [stuClass, setStuClass] = useState('Class 12');
-  const [stuSubject, setStuSubject] = useState('Biology (Boards + NEET)');
-  const [stuBranch, setStuBranch] = useState<BranchId>('sobhan');
-  const [stuSession, setStuSession] = useState('2026-27');
   const [stuPassword, setStuPassword] = useState('');
-  const [stuConfirmPassword, setStuConfirmPassword] = useState('');
   const [showStuPassword, setShowStuPassword] = useState(false);
-  const [showStuConfirm, setShowStuConfirm] = useState(false);
-  const [createdStudentId, setCreatedStudentId] = useState<string | null>(null);
 
-  // Admin-Assisted Password Recovery & One-Time Token Completion State
+  // First-Time Account Activation via Resend Gmail OTP (Students, Teachers, Staff)
+  const [activateStep, setActivateStep] = useState<1 | 2 | 3>(1);
+  const [activateCountryCode, setActivateCountryCode] = useState('+91');
+  const [activatePhone, setActivatePhone] = useState('');
+  const [activateEmailConfirm, setActivateEmailConfirm] = useState('');
+  const [activateChallengeId, setActivateChallengeId] = useState('');
+  const [activateMaskedEmail, setActivateMaskedEmail] = useState<string | undefined>(undefined);
+  const [activateOtp, setActivateOtp] = useState('');
+  const [activateCooldown, setActivateCooldown] = useState(0);
+  const [activateVerificationToken, setActivateVerificationToken] = useState('');
+  const [activatePassword, setActivatePassword] = useState('');
+  const [activateConfirmPassword, setActivateConfirmPassword] = useState('');
+  const [showActivatePassword, setShowActivatePassword] = useState(false);
+
+  // Forgot Password via Resend Gmail OTP (Admin, Teacher, Student)
+  const [forgotStep, setForgotStep] = useState<1 | 2 | 3>(1);
+  const [forgotCountryCode, setForgotCountryCode] = useState('+91');
+  const [forgotIdentifier, setForgotIdentifier] = useState('');
+  const [forgotChallengeId, setForgotChallengeId] = useState('');
+  const [forgotMaskedEmail, setForgotMaskedEmail] = useState<string | undefined>(undefined);
+  const [forgotOtp, setForgotOtp] = useState('');
+  const [forgotCooldown, setForgotCooldown] = useState(0);
+  const [forgotResetToken, setForgotResetToken] = useState('');
+  const [forgotNewPassword, setForgotNewPassword] = useState('');
+  const [forgotConfirmPassword, setForgotConfirmPassword] = useState('');
+  const [showForgotPassword, setShowForgotPassword] = useState(false);
+
+  // Optional Admin-Assisted Fallback Recovery & One-Time Token Completion State
+  const [showAdminAssistedFallback, setShowAdminAssistedFallback] = useState(false);
   const [recoveryCountryCode, setRecoveryCountryCode] = useState('+91');
   const [recoveryIdentifier, setRecoveryIdentifier] = useState('');
   const [recoveryNote, setRecoveryNote] = useState('');
@@ -154,8 +194,8 @@ export const LoginPage: React.FC = () => {
   const [intlConfirmPassword, setIntlConfirmPassword] = useState('');
   const [showIntlPassword, setShowIntlPassword] = useState(false);
 
-  // Teacher Login & Recovery State
-  const [teacherMode, setTeacherMode] = useState<'signin' | 'forgot'>('signin');
+  // Teacher Login & Activation/Recovery State
+  const [teacherMode, setTeacherMode] = useState<'signin' | 'activate' | 'forgot'>('signin');
   const [teacherIdentifier, setTeacherIdentifier] = useState('');
   const [teacherCountryCode, setTeacherCountryCode] = useState('+91');
   const [teacherPassword, setTeacherPassword] = useState('');
@@ -173,6 +213,22 @@ export const LoginPage: React.FC = () => {
   const [adminPassword, setAdminPassword] = useState('');
   const [adminConfirmPassword, setAdminConfirmPassword] = useState('');
   const [showAdminPassword, setShowAdminPassword] = useState(false);
+
+  useEffect(() => {
+    if (activateCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setActivateCooldown((c) => (c > 0 ? c - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [activateCooldown]);
+
+  useEffect(() => {
+    if (forgotCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setForgotCooldown((c) => (c > 0 ? c - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [forgotCooldown]);
 
   useEffect(() => {
     fetchAdminStatus()
@@ -202,11 +258,16 @@ export const LoginPage: React.FC = () => {
     return () => window.removeEventListener('hashchange', syncTokenFromHash);
   }, []);
 
-  const handleSwitchRole = (r: RoleTab) => {
-    setRoleTab(r);
+  const clearFeedback = () => {
     setAuthError(null);
     setInfoNotice(null);
+    setPendingActivationPrompt(false);
     setRecoverySubmittedMsg(null);
+  };
+
+  const handleSwitchRole = (r: RoleTab) => {
+    setRoleTab(r);
+    clearFeedback();
     if (r === 'admin') {
       fetchAdminStatus()
         .then((res) => setAdminStatus({ loaded: true, initialized: res.initialized, maskedMobile: res.maskedMobile }))
@@ -230,13 +291,12 @@ export const LoginPage: React.FC = () => {
 
   const handleGoogleLogin = async (overrideCurriculum?: CurriculumType) => {
     setBusy(true);
-    setAuthError(null);
-    setInfoNotice(null);
+    clearFeedback();
     try {
       const chosenCurriculum = overrideCurriculum || (studentTrack === 'international' ? 'igcse' : 'cbse');
       const profile = await loginWithGoogle({
         curriculum: chosenCurriculum,
-        branchId: chosenCurriculum === 'igcse' || chosenCurriculum === 'a_level' ? 'online-global' : stuBranch,
+        branchId: chosenCurriculum === 'igcse' || chosenCurriculum === 'a_level' ? 'online-global' : 'sobhan',
       });
       completeSignIn(profile, `Signed in as ${profile.displayName} (${profile.role.replace('_', ' ')})`);
     } catch (err) {
@@ -247,12 +307,12 @@ export const LoginPage: React.FC = () => {
   };
 
   // ============================================================================
-  // INDIAN STUDENT HANDLERS (DIRECT STRONG PASSWORD REGISTRATION, NO OTP)
+  // NORMAL STUDENT SIGN IN (MOBILE + PASSWORD ONLY, ZERO OTP)
   // ============================================================================
 
   const handleIndianSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
-    setAuthError(null);
+    clearFeedback();
     const digits = stuPhone.replace(/\D/g, '');
     if (digits.length !== 10 || !stuPassword) {
       setAuthError('Enter your registered 10-digit Indian mobile number and password.');
@@ -264,79 +324,226 @@ export const LoginPage: React.FC = () => {
         countryCode: '+91',
         phoneNumber: digits,
         password: stuPassword,
+        rememberMe,
       });
       completeSignIn(res.user, `Welcome back, ${res.user.displayName}!`);
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Unable to sign in.');
+      const code = getApiErrorCode(err);
+      const message = err instanceof Error ? err.message : 'Unable to sign in.';
+      setAuthError(message);
+      if (code === 'ACCOUNT_PENDING_ACTIVATION' || message.toLowerCase().includes('pending first-time activation')) {
+        setPendingActivationPrompt(true);
+        setActivateCountryCode('+91');
+        setActivatePhone(digits);
+      }
     } finally {
       setBusy(false);
     }
   };
 
-  const handleAdvanceRegStep1 = (e: React.FormEvent) => {
+  // ============================================================================
+  // FIRST-TIME ACCOUNT ACTIVATION VIA RESEND GMAIL OTP
+  // ============================================================================
+
+  const handleRequestActivationOtp = async (e: React.FormEvent) => {
     e.preventDefault();
-    setAuthError(null);
-    if (!stuFullName.trim() || !stuGuardian.trim()) {
-      setAuthError('Full name and parent/guardian name are required.');
+    clearFeedback();
+    const digits = activatePhone.replace(/\D/g, '');
+    if (digits.length < 7) {
+      setAuthError('Enter your registered mobile number.');
       return;
     }
-    const digits = stuPhone.replace(/\D/g, '');
-    if (digits.length !== 10) {
-      setAuthError('Enter a valid 10-digit Indian mobile number (+91).');
-      return;
+    setBusy(true);
+    try {
+      const res = await requestAccountActivationOtp({
+        countryCode: activateCountryCode,
+        phoneNumber: digits,
+        email: activateEmailConfirm.trim() || undefined,
+      });
+      setActivateChallengeId(res.challengeId);
+      setActivateMaskedEmail(res.maskedEmail);
+      setActivateCooldown(res.cooldownSeconds || 60);
+      setActivateStep(2);
+      setInfoNotice(
+        res.maskedEmail
+          ? `6-digit Gmail OTP sent to ${res.maskedEmail}. Expires in 5 minutes.`
+          : res.message
+      );
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Unable to send activation OTP email.');
+    } finally {
+      setBusy(false);
     }
-    setRegStep(2);
   };
 
-  const handleCompleteIndianRegistration = async (e: React.FormEvent) => {
+  const handleVerifyActivationOtp = async (e: React.FormEvent) => {
     e.preventDefault();
-    setAuthError(null);
-    const strength = evaluatePasswordStrength(stuPassword);
-    if (!strength.valid) {
-      setAuthError(
-        'Password must be 8+ characters with uppercase, lowercase, a number, and a special character.'
-      );
+    clearFeedback();
+    if (!/^\d{6}$/.test(activateOtp.trim())) {
+      setAuthError('Enter the 6-digit verification code sent to your registered Gmail.');
       return;
     }
-    if (stuPassword !== stuConfirmPassword) {
+    setBusy(true);
+    try {
+      const res = await verifyAccountActivationOtp({
+        challengeId: activateChallengeId,
+        countryCode: activateCountryCode,
+        phoneNumber: activatePhone.replace(/\D/g, ''),
+        otpCode: activateOtp.trim(),
+      });
+      setActivateVerificationToken(res.verificationToken);
+      setActivateStep(3);
+      setInfoNotice(
+        res.displayName
+          ? `Verified ${res.displayName}. Choose your personal password below.`
+          : 'Gmail OTP verified. Create your personal password below.'
+      );
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Invalid or expired OTP code.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCompleteActivation = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearFeedback();
+    const strength = evaluatePasswordStrength(activatePassword);
+    if (!strength.valid) {
+      setAuthError('Password must be 8+ characters with uppercase, lowercase, a number, and a special character.');
+      return;
+    }
+    if (activatePassword !== activateConfirmPassword) {
       setAuthError('Password and Confirm Password do not match.');
       return;
     }
     setBusy(true);
     try {
-      const res = await registerIndianStudent({
-        fullName: stuFullName.trim(),
-        countryCode: '+91',
-        phoneNumber: stuPhone.replace(/\D/g, ''),
-        email: stuEmail.trim() || undefined,
-        guardianName: stuGuardian.trim(),
-        classId: stuClass,
-        subject: stuSubject,
-        branchId: stuBranch,
-        academicSession: stuSession,
-        password: stuPassword,
-        confirmPassword: stuConfirmPassword,
+      const res = await completeAccountActivation({
+        verificationToken: activateVerificationToken,
+        countryCode: activateCountryCode,
+        phoneNumber: activatePhone.replace(/\D/g, ''),
+        password: activatePassword,
+        confirmPassword: activateConfirmPassword,
+        rememberMe,
       });
-      setCreatedStudentId(res.studentId);
-      setCurrentUser({ ...res.user, authSource: 'eri_session' });
-      setStudentCurriculum('cbse');
-      setRegStep(3);
-      showToast(`Registration completed! Student ID: ${res.studentId}`);
+      setActivatePassword('');
+      setActivateConfirmPassword('');
+      setActivateOtp('');
+      setActivateVerificationToken('');
+      setActivateStep(1);
+      completeSignIn(res.user, `Account activated! Welcome, ${res.user.displayName}.`);
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Registration failed.');
+      setAuthError(err instanceof Error ? err.message : 'Unable to complete account activation.');
     } finally {
       setBusy(false);
     }
   };
 
   // ============================================================================
-  // ADMIN-ASSISTED PASSWORD RECOVERY & ONE-TIME LINK HANDLERS
+  // FORGOT PASSWORD RECOVERY VIA RESEND GMAIL OTP
+  // ============================================================================
+
+  const handleRequestForgotOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearFeedback();
+    const raw = forgotIdentifier.trim();
+    if (raw.length < 4) {
+      setAuthError('Enter your registered mobile number or email address.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await requestForgotPasswordOtp({
+        countryCode: forgotCountryCode,
+        identifier: raw,
+      });
+      setForgotChallengeId(res.challengeId);
+      setForgotMaskedEmail(res.maskedEmail);
+      setForgotCooldown(res.cooldownSeconds || 60);
+      setForgotStep(2);
+      setInfoNotice(
+        res.maskedEmail
+          ? `6-digit password recovery OTP sent to ${res.maskedEmail}. Expires in 5 minutes.`
+          : res.message
+      );
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Unable to send recovery OTP.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleVerifyForgotOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearFeedback();
+    if (!/^\d{6}$/.test(forgotOtp.trim())) {
+      setAuthError('Enter the 6-digit recovery code sent to your email.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await verifyForgotPasswordOtp({
+        challengeId: forgotChallengeId,
+        countryCode: forgotCountryCode,
+        identifier: forgotIdentifier.trim(),
+        otpCode: forgotOtp.trim(),
+      });
+      setForgotResetToken(res.resetToken);
+      setForgotStep(3);
+      setInfoNotice('Email OTP verified. Set your new strong password below.');
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Invalid or expired recovery OTP.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCompleteForgotReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearFeedback();
+    const strength = evaluatePasswordStrength(forgotNewPassword);
+    if (!strength.valid) {
+      setAuthError('New password must be 8+ characters with uppercase, lowercase, a number, and a special character.');
+      return;
+    }
+    if (forgotNewPassword !== forgotConfirmPassword) {
+      setAuthError('New password and Confirm Password do not match.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await resetPasswordWithEmailOtp({
+        resetToken: forgotResetToken,
+        countryCode: forgotCountryCode,
+        identifier: forgotIdentifier.trim(),
+        newPassword: forgotNewPassword,
+        confirmPassword: forgotConfirmPassword,
+      });
+      setForgotNewPassword('');
+      setForgotConfirmPassword('');
+      setForgotOtp('');
+      setForgotResetToken('');
+      setForgotStep(1);
+      if (roleTab === 'student') setStudentMode('signin');
+      if (roleTab === 'teacher') setTeacherMode('signin');
+      if (roleTab === 'admin') setAdminMode('signin');
+      setInfoNotice(res.message || 'Password updated cleanly. Sign in with your new password.');
+      showToast('Password updated! Please sign in with your new password.');
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Unable to reset password.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // ============================================================================
+  // ADMIN-ASSISTED FALLBACK RECOVERY & ONE-TIME TOKEN HANDLERS
   // ============================================================================
 
   const handleSubmitRecoveryRequest = async (e: React.FormEvent) => {
     e.preventDefault();
-    setAuthError(null);
-    setRecoverySubmittedMsg(null);
+    clearFeedback();
     const cleanId = recoveryIdentifier.trim();
     if (cleanId.length < 3) {
       setAuthError('Enter your registered mobile number, email address, or Student ID.');
@@ -361,7 +568,7 @@ export const LoginPage: React.FC = () => {
 
   const handleCompleteTokenReset = async (e: React.FormEvent) => {
     e.preventDefault();
-    setAuthError(null);
+    clearFeedback();
     if (!resetTokenInput.trim()) {
       setAuthError('Paste your single-use approval token from the administrator link.');
       return;
@@ -406,7 +613,7 @@ export const LoginPage: React.FC = () => {
 
   const handleIntlSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
-    setAuthError(null);
+    clearFeedback();
     if (!intlPassword) {
       setAuthError('Enter your password.');
       return;
@@ -415,11 +622,12 @@ export const LoginPage: React.FC = () => {
     try {
       const res =
         intlSignInIdentifier === 'email'
-          ? await loginInternationalStudent({ email: intlEmail.trim(), password: intlPassword })
+          ? await loginInternationalStudent({ email: intlEmail.trim(), password: intlPassword, rememberMe })
           : await loginInternationalStudent({
               countryCode: intlCountryCode,
               phoneNumber: intlPhone.replace(/\D/g, ''),
               password: intlPassword,
+              rememberMe,
             });
       completeSignIn(res.user, `Welcome to ERI Global Portal, ${res.user.displayName}!`);
     } catch (err) {
@@ -431,7 +639,7 @@ export const LoginPage: React.FC = () => {
 
   const handleIntlRegister = async (e: React.FormEvent) => {
     e.preventDefault();
-    setAuthError(null);
+    clearFeedback();
     if (!intlFullName.trim()) {
       setAuthError('Enter your full name.');
       return;
@@ -477,9 +685,9 @@ export const LoginPage: React.FC = () => {
 
   const handleTeacherPasswordLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    setAuthError(null);
+    clearFeedback();
     if (!teacherIdentifier.trim() || !teacherPassword) {
-      setAuthError('Enter your faculty email or mobile number and password.');
+      setAuthError('Enter your registered faculty mobile number (or email) and password.');
       return;
     }
     setBusy(true);
@@ -488,10 +696,23 @@ export const LoginPage: React.FC = () => {
         identifier: teacherIdentifier.trim(),
         countryCode: teacherCountryCode,
         password: teacherPassword,
+        rememberMe,
       });
       completeSignIn(res.user, `Signed in as ${res.user.displayName} (Faculty)`);
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Invalid faculty credentials.');
+      const code = getApiErrorCode(err);
+      const message = err instanceof Error ? err.message : 'Invalid faculty credentials.';
+      setAuthError(message);
+      if (code === 'ACCOUNT_PENDING_ACTIVATION' || message.toLowerCase().includes('pending first-time activation')) {
+        setPendingActivationPrompt(true);
+        const digits = teacherIdentifier.replace(/\D/g, '');
+        if (digits.length >= 7 && !teacherIdentifier.includes('@')) {
+          setActivateCountryCode(teacherCountryCode);
+          setActivatePhone(digits);
+        } else if (teacherIdentifier.includes('@')) {
+          setActivateEmailConfirm(teacherIdentifier.trim());
+        }
+      }
     } finally {
       setBusy(false);
     }
@@ -499,7 +720,7 @@ export const LoginPage: React.FC = () => {
 
   const handleAdminSetupSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setAuthError(null);
+    clearFeedback();
     const strength = evaluatePasswordStrength(adminPassword);
     if (!strength.valid) {
       setAuthError(
@@ -531,31 +752,38 @@ export const LoginPage: React.FC = () => {
 
   const handleAdminMobileLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    setAuthError(null);
+    clearFeedback();
     const trimmed = adminPhone.trim();
     if (!trimmed || !adminPassword) {
-      setAuthError('Enter administrator mobile number or staff email and password.');
+      setAuthError('Enter administrator mobile number or email and password.');
       return;
     }
     setBusy(true);
     try {
       const res = trimmed.includes('@')
-        ? await loginAdminWithMobile({ identifier: trimmed, password: adminPassword })
+        ? await loginAdminWithMobile({ identifier: trimmed, password: adminPassword, rememberMe })
         : await loginAdminWithMobile({
             countryCode: '+91',
             phoneNumber: trimmed.replace(/\D/g, ''),
             password: adminPassword,
+            rememberMe,
           });
       const roleLabel = res.user.role === 'branch_manager' ? 'Branch Manager' : 'Super Admin';
       completeSignIn(res.user, `Signed in as ${res.user.displayName} (${roleLabel})`);
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Invalid administrator credentials.');
+      const code = getApiErrorCode(err);
+      const message = err instanceof Error ? err.message : 'Invalid administrator credentials.';
+      setAuthError(message);
+      if (code === 'ACCOUNT_PENDING_ACTIVATION') {
+        setPendingActivationPrompt(true);
+      }
     } finally {
       setBusy(false);
     }
   };
 
-  const stuPwStrength = evaluatePasswordStrength(stuPassword);
+  const activatePwStrength = evaluatePasswordStrength(activatePassword);
+  const forgotPwStrength = evaluatePasswordStrength(forgotNewPassword);
   const intlPwStrength = evaluatePasswordStrength(intlPassword);
   const adminPwStrength = evaluatePasswordStrength(adminPassword);
   const tokenPwStrength = evaluatePasswordStrength(tokenNewPassword);
@@ -666,7 +894,7 @@ export const LoginPage: React.FC = () => {
       <div className="lg:col-span-7 flex items-center justify-center p-4 sm:p-8 lg:p-10">
         <div className="w-full max-w-lg bg-light-surface-container-lowest border border-light-outline-variant/70 rounded-2xl p-5 sm:p-7 shadow-sm space-y-5">
           <div>
-            <h2 className="font-display text-headline-md text-light-primary">Sign In / Register to ERI Portal</h2>
+            <h2 className="font-display text-headline-md text-light-primary">Sign In / Activate ERI Portal</h2>
             <p className="text-body-md text-light-on-surface-variant mt-1">{ROLE_INFO[roleTab].hint}</p>
           </div>
 
@@ -716,9 +944,30 @@ export const LoginPage: React.FC = () => {
           {authError && (
             <div
               role="alert"
-              className="rounded-lg bg-light-error-container/70 border border-light-error/30 p-3 text-xs text-light-on-error-container"
+              className="rounded-lg bg-light-error-container/70 border border-light-error/30 p-3 text-xs text-light-on-error-container space-y-2"
             >
-              {authError}
+              <p>{authError}</p>
+              {pendingActivationPrompt && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearFeedback();
+                    if (roleTab === 'student') {
+                      setStudentTrack('indian');
+                      setStudentMode('activate');
+                    } else if (roleTab === 'teacher') {
+                      setTeacherMode('activate');
+                    } else {
+                      setRoleTab('teacher');
+                      setTeacherMode('activate');
+                    }
+                    setActivateStep(1);
+                  }}
+                  className="px-3 min-h-[36px] rounded-md bg-light-primary text-light-on-primary font-label font-semibold cursor-pointer"
+                >
+                  Activate Account with Gmail OTP →
+                </button>
+              )}
             </div>
           )}
 
@@ -758,7 +1007,7 @@ export const LoginPage: React.FC = () => {
 
               <div>
                 <label className="block font-label font-semibold text-light-primary mb-1">
-                  Single-Use Approval / Onboarding Token *
+                  Single-Use Approval Token *
                 </label>
                 <input
                   type="text"
@@ -819,7 +1068,7 @@ export const LoginPage: React.FC = () => {
           )}
 
           {/* ================================================================
-              STUDENT TAB (INDIAN +91 DIRECT PASSWORD & INTERNATIONAL PORTAL)
+              STUDENT TAB (MOBILE + PASSWORD SIGN IN & GMAIL OTP ACTIVATION/RECOVERY)
               ================================================================ */}
           {roleTab === 'student' && (
             <div className="space-y-4">
@@ -829,9 +1078,8 @@ export const LoginPage: React.FC = () => {
                   type="button"
                   onClick={() => {
                     setStudentTrack('indian');
-                    setAuthError(null);
-                    setInfoNotice(null);
-                    setRecoverySubmittedMsg(null);
+                    if (studentMode === 'register') setStudentMode('activate');
+                    clearFeedback();
                   }}
                   className={`min-h-[40px] rounded-md font-label text-xs font-semibold cursor-pointer ${
                     studentTrack === 'indian'
@@ -845,9 +1093,7 @@ export const LoginPage: React.FC = () => {
                   type="button"
                   onClick={() => {
                     setStudentTrack('international');
-                    setAuthError(null);
-                    setInfoNotice(null);
-                    setRecoverySubmittedMsg(null);
+                    clearFeedback();
                   }}
                   className={`min-h-[40px] rounded-md font-label text-xs font-semibold cursor-pointer ${
                     studentTrack === 'international'
@@ -861,22 +1107,28 @@ export const LoginPage: React.FC = () => {
 
               {/* Mode Switcher */}
               <div className="flex flex-wrap gap-2 text-xs">
-                {(
-                  [
-                    { id: 'signin', label: 'Sign In' },
-                    { id: 'register', label: 'New Registration' },
-                    { id: 'forgot', label: 'Forgot Password' },
-                  ] as { id: StudentMode; label: string }[]
+                {(studentTrack === 'indian'
+                  ? [
+                      { id: 'signin' as StudentMode, label: 'Sign In' },
+                      { id: 'activate' as StudentMode, label: 'Activate Account (Gmail OTP)' },
+                      { id: 'forgot' as StudentMode, label: 'Forgot Password' },
+                    ]
+                  : [
+                      { id: 'signin' as StudentMode, label: 'Sign In' },
+                      { id: 'register' as StudentMode, label: 'Global Registration' },
+                      { id: 'activate' as StudentMode, label: 'Activate Account' },
+                      { id: 'forgot' as StudentMode, label: 'Forgot Password' },
+                    ]
                 ).map((m) => (
                   <button
                     key={m.id}
                     type="button"
                     onClick={() => {
                       setStudentMode(m.id);
-                      setRegStep(1);
-                      setAuthError(null);
-                      setInfoNotice(null);
-                      setRecoverySubmittedMsg(null);
+                      setActivateStep(1);
+                      setForgotStep(1);
+                      setShowAdminAssistedFallback(false);
+                      clearFeedback();
                     }}
                     className={`px-3 min-h-[36px] rounded-full font-label font-semibold cursor-pointer ${
                       studentMode === m.id
@@ -889,13 +1141,13 @@ export const LoginPage: React.FC = () => {
                 ))}
               </div>
 
-              {/* INDIAN STUDENT: SIGN IN */}
+              {/* INDIAN STUDENT: NORMAL SIGN IN (MOBILE + PASSWORD ONLY, ZERO OTP) */}
               {studentTrack === 'indian' && studentMode === 'signin' && (
                 <div className="space-y-4">
                   <form onSubmit={handleIndianSignIn} className="space-y-3">
                     <div>
                       <label className="block font-label text-xs font-semibold text-light-primary mb-1">
-                        Indian Mobile Number
+                        Registered Mobile Number
                       </label>
                       <div className="flex gap-2">
                         <span className="min-h-[44px] px-3 rounded-lg border border-light-outline-variant bg-light-surface-container flex items-center font-mono text-xs font-bold text-light-primary">
@@ -914,15 +1166,26 @@ export const LoginPage: React.FC = () => {
                     </div>
 
                     <div>
-                      <label className="block font-label text-xs font-semibold text-light-primary mb-1">
-                        Password
-                      </label>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="block font-label text-xs font-semibold text-light-primary">Password</label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setStudentMode('forgot');
+                            setForgotStep(1);
+                            clearFeedback();
+                          }}
+                          className="text-[11px] font-semibold text-light-secondary hover:underline cursor-pointer"
+                        >
+                          Forgot Password?
+                        </button>
+                      </div>
                       <div className="relative">
                         <input
                           type={showStuPassword ? 'text' : 'password'}
                           value={stuPassword}
                           onChange={(e) => setStuPassword(e.target.value)}
-                          placeholder="Enter your password"
+                          placeholder="Enter your personal password"
                           className="w-full min-h-[44px] px-3 pr-11 rounded-lg border border-light-outline-variant bg-light-surface text-sm"
                         />
                         <button
@@ -938,6 +1201,29 @@ export const LoginPage: React.FC = () => {
                       </div>
                     </div>
 
+                    <div className="flex items-center justify-between text-xs">
+                      <label className="inline-flex items-center gap-2 cursor-pointer text-light-on-surface-variant">
+                        <input
+                          type="checkbox"
+                          checked={rememberMe}
+                          onChange={(e) => setRememberMe(e.target.checked)}
+                        />
+                        <span>Remember me (7 days)</span>
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStudentMode('activate');
+                          setActivateStep(1);
+                          if (stuPhone) setActivatePhone(stuPhone);
+                          clearFeedback();
+                        }}
+                        className="font-semibold text-light-secondary hover:underline cursor-pointer"
+                      >
+                        First-time user? Activate →
+                      </button>
+                    </div>
+
                     <button
                       type="submit"
                       disabled={busy}
@@ -946,6 +1232,19 @@ export const LoginPage: React.FC = () => {
                       {busy ? 'Signing In...' : 'Sign In with Mobile & Password'}
                     </button>
                   </form>
+
+                  <div className="rounded-lg bg-light-surface-container-low border border-light-outline-variant/60 p-3 text-[11px] flex items-center justify-between gap-2">
+                    <span className="text-light-on-surface-variant">
+                      New to ERI and not enrolled yet?
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => navigate('home')}
+                      className="font-label font-semibold text-light-secondary hover:underline shrink-0 cursor-pointer"
+                    >
+                      Submit Admission Enquiry →
+                    </button>
+                  </div>
 
                   <div className="relative flex items-center py-0.5">
                     <div className="flex-grow border-t border-light-outline-variant/60" />
@@ -965,22 +1264,39 @@ export const LoginPage: React.FC = () => {
                 </div>
               )}
 
-              {/* INDIAN STUDENT: 3-STEP DIRECT PASSWORD REGISTRATION WIZARD (NO OTP) */}
-              {studentTrack === 'indian' && studentMode === 'register' && (
+              {/* FIRST-TIME ACCOUNT ACTIVATION VIA RESEND GMAIL OTP (INDIAN & GLOBAL STUDENTS) */}
+              {studentMode === 'activate' && (
                 <div className="space-y-4">
-                  {/* Step Progress Strip */}
+                  <div className="rounded-lg bg-light-surface-container-low border border-light-outline-variant/60 p-3 text-xs space-y-1">
+                    <p className="font-semibold text-light-primary">
+                      First-Time Account Activation (Gmail OTP Verification)
+                    </p>
+                    <p className="text-[11px] text-light-on-surface-variant">
+                      Pre-registered students verify a 6-digit OTP sent via Gmail/Resend and set their own personal
+                      password. Normal daily sign-ins only use your mobile number and password.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => navigate('home')}
+                      className="text-[11px] font-semibold text-light-secondary hover:underline cursor-pointer"
+                    >
+                      Not enrolled yet? Submit an Admission Enquiry on Homepage →
+                    </button>
+                  </div>
+
+                  {/* Step Strip */}
                   <div className="grid grid-cols-3 gap-1.5 text-center">
                     {[
-                      { step: 1, label: '1. Details' },
-                      { step: 2, label: '2. Password' },
-                      { step: 3, label: '3. Complete' },
+                      { step: 1, label: '1. Mobile ID' },
+                      { step: 2, label: '2. Gmail OTP' },
+                      { step: 3, label: '3. Set Password' },
                     ].map((s) => (
                       <div
                         key={s.step}
                         className={`py-1.5 px-1 rounded-md font-label text-[11px] font-semibold ${
-                          regStep === s.step
+                          activateStep === s.step
                             ? 'bg-light-primary text-light-on-primary'
-                            : regStep > s.step
+                            : activateStep > s.step
                             ? 'bg-success-container text-on-success-container'
                             : 'bg-light-surface-container text-light-on-surface-variant'
                         }`}
@@ -990,348 +1306,382 @@ export const LoginPage: React.FC = () => {
                     ))}
                   </div>
 
-                  {regStep === 1 && (
-                    <form onSubmit={handleAdvanceRegStep1} className="space-y-3 text-xs">
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <div>
-                          <label className="block font-label font-semibold text-light-primary mb-1">
-                            Student Full Name *
-                          </label>
-                          <input
-                            type="text"
-                            value={stuFullName}
-                            onChange={(e) => setStuFullName(e.target.value)}
-                            placeholder="e.g., Aarav Kumar"
-                            className="w-full min-h-[44px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-sm"
-                          />
-                        </div>
-                        <div>
-                          <label className="block font-label font-semibold text-light-primary mb-1">
-                            Guardian / Parent Name *
-                          </label>
-                          <input
-                            type="text"
-                            value={stuGuardian}
-                            onChange={(e) => setStuGuardian(e.target.value)}
-                            placeholder="e.g., Rajesh Kumar"
-                            className="w-full min-h-[44px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-sm"
-                          />
-                        </div>
-                      </div>
-
+                  {activateStep === 1 && (
+                    <form onSubmit={handleRequestActivationOtp} className="space-y-3 text-xs">
                       <div>
                         <label className="block font-label font-semibold text-light-primary mb-1">
-                          Indian Mobile Number (+91) *
+                          Registered Mobile Number *
                         </label>
                         <div className="flex gap-2">
-                          <span className="min-h-[44px] px-3 rounded-lg border border-light-outline-variant bg-light-surface-container flex items-center font-mono font-bold text-light-primary">
-                            +91
-                          </span>
+                          <select
+                            value={activateCountryCode}
+                            onChange={(e) => setActivateCountryCode(e.target.value)}
+                            className="min-h-[44px] px-2 rounded-lg border border-light-outline-variant bg-light-surface-container font-mono font-bold text-xs"
+                          >
+                            <option value="+91">+91 (IN)</option>
+                            {INTL_COUNTRIES.map((c) => (
+                              <option key={c.name} value={c.code}>
+                                {c.code}
+                              </option>
+                            ))}
+                          </select>
                           <input
                             type="tel"
-                            inputMode="numeric"
-                            maxLength={10}
-                            value={stuPhone}
-                            onChange={(e) => setStuPhone(e.target.value.replace(/\D/g, ''))}
-                            placeholder="10-digit mobile number"
+                            required
+                            value={activatePhone}
+                            onChange={(e) => setActivatePhone(e.target.value.replace(/\D/g, ''))}
+                            placeholder="10-digit registered mobile"
                             className="flex-1 min-h-[44px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-sm font-mono"
                           />
                         </div>
                       </div>
-
                       <div>
                         <label className="block font-label font-semibold text-light-primary mb-1">
-                          Optional Email (for notices)
+                          Registered Email / Gmail (Optional check)
                         </label>
                         <input
                           type="email"
-                          value={stuEmail}
-                          onChange={(e) => setStuEmail(e.target.value)}
-                          placeholder="student@example.com"
-                          className="w-full min-h-[44px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-sm"
+                          value={activateEmailConfirm}
+                          onChange={(e) => setActivateEmailConfirm(e.target.value)}
+                          placeholder="student@gmail.com"
+                          className="w-full min-h-[42px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-xs"
                         />
                       </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <div>
-                          <label className="block font-label font-semibold text-light-primary mb-1">Class *</label>
-                          <select
-                            value={stuClass}
-                            onChange={(e) => setStuClass(e.target.value)}
-                            className="w-full min-h-[44px] px-2.5 rounded-lg border border-light-outline-variant bg-light-surface text-xs font-medium"
-                          >
-                            {[4, 5, 6, 7, 8, 9, 10, 11, 12].map((cls) => (
-                              <option key={cls} value={`Class ${cls}`}>
-                                Class {cls}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                        <div>
-                          <label className="block font-label font-semibold text-light-primary mb-1">
-                            Campus Branch *
-                          </label>
-                          <select
-                            value={stuBranch}
-                            onChange={(e) => setStuBranch(e.target.value as BranchId)}
-                            className="w-full min-h-[44px] px-2.5 rounded-lg border border-light-outline-variant bg-light-surface text-xs font-medium"
-                          >
-                            <option value="sobhan">Sobhan Branch (HQ)</option>
-                            <option value="allalpatti">Allalpatti Branch</option>
-                            <option value="online-global">Online Global</option>
-                          </select>
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <div>
-                          <label className="block font-label font-semibold text-light-primary mb-1">
-                            Subject / Course Track *
-                          </label>
-                          <select
-                            value={stuSubject}
-                            onChange={(e) => setStuSubject(e.target.value)}
-                            className="w-full min-h-[44px] px-2.5 rounded-lg border border-light-outline-variant bg-light-surface text-xs font-medium"
-                          >
-                            <option>Biology (Boards + NEET)</option>
-                            <option>Foundation Science &amp; Mathematics</option>
-                            <option>Physics, Chemistry &amp; Biology</option>
-                            <option>Mathematics &amp; Science Olympiad</option>
-                            <option>All Subjects (Classes 4–10)</option>
-                          </select>
-                        </div>
-                        <div>
-                          <label className="block font-label font-semibold text-light-primary mb-1">
-                            Academic Session
-                          </label>
-                          <select
-                            value={stuSession}
-                            onChange={(e) => setStuSession(e.target.value)}
-                            className="w-full min-h-[44px] px-2.5 rounded-lg border border-light-outline-variant bg-light-surface text-xs font-medium"
-                          >
-                            <option value="2026-27">2026–27 Session</option>
-                            <option value="2025-26">2025–26 Session</option>
-                          </select>
-                        </div>
-                      </div>
-
                       <button
                         type="submit"
-                        className="w-full min-h-[44px] rounded-lg bg-light-primary text-light-on-primary font-label text-xs font-bold hover:bg-light-secondary cursor-pointer"
+                        disabled={busy}
+                        className="w-full min-h-[44px] rounded-lg bg-light-primary text-light-on-primary font-label font-bold hover:bg-light-secondary disabled:opacity-60 cursor-pointer"
                       >
-                        Continue to Create Strong Password →
+                        {busy ? 'Sending Gmail OTP...' : 'Send 6-Digit Gmail OTP →'}
                       </button>
                     </form>
                   )}
 
-                  {regStep === 2 && (
-                    <form onSubmit={handleCompleteIndianRegistration} className="space-y-3 text-xs">
+                  {activateStep === 2 && (
+                    <form onSubmit={handleVerifyActivationOtp} className="space-y-3 text-xs">
                       <div className="rounded-lg bg-light-surface-container-low border border-light-outline-variant/60 p-2.5 flex items-center justify-between gap-2">
-                        <span className="font-semibold text-light-primary">
-                          Scholar Mobile: <span className="font-mono">+91 {stuPhone}</span>
+                        <span>
+                          Email OTP sent to{' '}
+                          <strong className="font-mono text-light-primary">
+                            {activateMaskedEmail || 'registered email'}
+                          </strong>
                         </span>
                         <button
                           type="button"
-                          onClick={() => setRegStep(1)}
+                          onClick={() => setActivateStep(1)}
                           className="text-light-secondary font-semibold hover:underline cursor-pointer"
                         >
-                          Edit Details
+                          Change Mobile
                         </button>
                       </div>
-
                       <div>
                         <label className="block font-label font-semibold text-light-primary mb-1">
-                          Create Password (8+ chars, upper, lower, digit &amp; symbol)
+                          Enter 6-Digit Gmail OTP *
+                        </label>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={6}
+                          value={activateOtp}
+                          onChange={(e) => setActivateOtp(e.target.value.replace(/\D/g, ''))}
+                          placeholder="6-digit code"
+                          className="w-full min-h-[46px] px-3 rounded-lg border border-light-outline-variant bg-light-surface font-mono text-lg tracking-[0.35em] text-center"
+                        />
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] text-light-on-surface-variant">
+                          Valid for 5 minutes • Max 5 attempts
+                        </span>
+                        <button
+                          type="button"
+                          disabled={busy || activateCooldown > 0}
+                          onClick={(e) => void handleRequestActivationOtp(e)}
+                          className="font-semibold text-light-secondary hover:underline disabled:opacity-50 cursor-pointer"
+                        >
+                          {activateCooldown > 0 ? `Resend OTP in ${activateCooldown}s` : 'Resend OTP'}
+                        </button>
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={busy}
+                        className="w-full min-h-[44px] rounded-lg bg-light-primary text-light-on-primary font-label font-bold hover:bg-light-secondary disabled:opacity-60 cursor-pointer"
+                      >
+                        {busy ? 'Verifying OTP...' : 'Verify Gmail OTP & Continue →'}
+                      </button>
+                    </form>
+                  )}
+
+                  {activateStep === 3 && (
+                    <form onSubmit={handleCompleteActivation} className="space-y-3 text-xs">
+                      <div>
+                        <label className="block font-label font-semibold text-light-primary mb-1">
+                          Create Personal Password (8+ chars, upper, lower, digit &amp; symbol)
                         </label>
                         <div className="relative">
                           <input
-                            type={showStuPassword ? 'text' : 'password'}
-                            value={stuPassword}
-                            onChange={(e) => setStuPassword(e.target.value)}
+                            type={showActivatePassword ? 'text' : 'password'}
+                            value={activatePassword}
+                            onChange={(e) => setActivatePassword(e.target.value)}
                             placeholder="Create strong password"
                             className="w-full min-h-[44px] px-3 pr-11 rounded-lg border border-light-outline-variant bg-light-surface text-sm"
                           />
                           <button
                             type="button"
-                            onClick={() => setShowStuPassword((v) => !v)}
+                            onClick={() => setShowActivatePassword((v) => !v)}
                             className="absolute right-2 top-1/2 -translate-y-1/2 min-w-[36px] min-h-[36px] flex items-center justify-center text-light-outline cursor-pointer"
-                            aria-label="Toggle password visibility"
                           >
                             <span className="material-symbols-outlined text-lg">
-                              {showStuPassword ? 'visibility_off' : 'visibility'}
+                              {showActivatePassword ? 'visibility_off' : 'visibility'}
                             </span>
                           </button>
                         </div>
-                        <div className="mt-1.5 flex items-center justify-between text-[11px]">
-                          <div className="flex gap-1 flex-1 max-w-40">
-                            {[1, 2, 3, 4, 5].map((bar) => (
-                              <span
-                                key={bar}
-                                className={`h-1.5 flex-1 rounded-full ${
-                                  stuPwStrength.score >= bar
-                                    ? stuPwStrength.valid
-                                      ? 'bg-success'
-                                      : 'bg-warning'
-                                    : 'bg-light-surface-container'
-                                }`}
-                              />
-                            ))}
-                          </div>
-                          <span className="font-label font-semibold text-light-on-surface-variant">
-                            {stuPwStrength.label}
-                          </span>
-                        </div>
+                        <p className="text-[11px] text-light-on-surface-variant mt-1">
+                          Strength: <strong>{activatePwStrength.label}</strong>
+                        </p>
                       </div>
-
                       <div>
                         <label className="block font-label font-semibold text-light-primary mb-1">
-                          Confirm Password
+                          Confirm Personal Password
                         </label>
-                        <div className="relative">
-                          <input
-                            type={showStuConfirm ? 'text' : 'password'}
-                            value={stuConfirmPassword}
-                            onChange={(e) => setStuConfirmPassword(e.target.value)}
-                            placeholder="Re-enter password"
-                            className="w-full min-h-[44px] px-3 pr-11 rounded-lg border border-light-outline-variant bg-light-surface text-sm"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => setShowStuConfirm((v) => !v)}
-                            className="absolute right-2 top-1/2 -translate-y-1/2 min-w-[36px] min-h-[36px] flex items-center justify-center text-light-outline cursor-pointer"
-                            aria-label="Toggle confirm password visibility"
-                          >
-                            <span className="material-symbols-outlined text-lg">
-                              {showStuConfirm ? 'visibility_off' : 'visibility'}
-                            </span>
-                          </button>
-                        </div>
+                        <input
+                          type="password"
+                          value={activateConfirmPassword}
+                          onChange={(e) => setActivateConfirmPassword(e.target.value)}
+                          placeholder="Re-enter password"
+                          className="w-full min-h-[44px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-sm"
+                        />
                       </div>
-
-                      <p className="text-[11px] text-light-on-surface-variant">
-                        Your password is stored using Argon2id hashing. Neither administrators nor faculty can ever view
-                        it.
-                      </p>
-
+                      <label className="inline-flex items-center gap-2 cursor-pointer text-light-on-surface-variant">
+                        <input
+                          type="checkbox"
+                          checked={rememberMe}
+                          onChange={(e) => setRememberMe(e.target.checked)}
+                        />
+                        <span>Remember me (7 days)</span>
+                      </label>
                       <button
                         type="submit"
                         disabled={busy}
-                        className="w-full min-h-[44px] rounded-lg bg-light-primary text-light-on-primary font-label text-xs font-bold hover:bg-light-secondary disabled:opacity-60 cursor-pointer"
+                        className="w-full min-h-[44px] rounded-lg bg-light-primary text-light-on-primary font-label font-bold hover:bg-light-secondary disabled:opacity-60 cursor-pointer"
                       >
-                        {busy ? 'Creating Student Account...' : 'Complete Registration'}
+                        {busy ? 'Activating Account...' : 'Activate Account & Sign In'}
                       </button>
                     </form>
-                  )}
-
-                  {regStep === 3 && (
-                    <div className="rounded-xl bg-success-container/40 border border-success/30 p-5 space-y-3 text-center">
-                      <span className="material-symbols-outlined text-4xl text-success">verified</span>
-                      <h3 className="font-display text-lg text-light-primary">Registration Complete!</h3>
-                      <p className="text-xs text-light-on-surface">
-                        Student ID: <strong className="font-mono text-light-primary">{createdStudentId}</strong> •
-                        Session: <strong>{stuSession}</strong>
-                      </p>
-                      <p className="text-[11px] text-light-on-surface-variant">
-                        Admission status is <strong>Pending Approval</strong>. ERI administrators have been notified and
-                        will review your enrollment shortly.
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (intendedRoute && currentUser && canAccessRoute(intendedRoute, currentUser).allowed) {
-                            const dest = intendedRoute;
-                            setIntendedRoute(null);
-                            navigate(dest);
-                          } else {
-                            setIntendedRoute(null);
-                            navigate('student');
-                          }
-                        }}
-                        className="w-full min-h-[44px] rounded-lg bg-light-primary text-light-on-primary font-label text-xs font-bold hover:bg-light-secondary cursor-pointer"
-                      >
-                        {intendedRoute ? 'Continue to Requested Resource →' : 'Enter Student Portal →'}
-                      </button>
-                    </div>
                   )}
                 </div>
               )}
 
-              {/* STUDENT ADMIN-ASSISTED PASSWORD RECOVERY (INDIAN & INTERNATIONAL) */}
+              {/* STUDENT FORGOT PASSWORD VIA RESEND GMAIL OTP (+ ADMIN-ASSISTED FALLBACK) */}
               {studentMode === 'forgot' && (
                 <div className="space-y-3 text-xs">
                   <div className="rounded-lg bg-light-surface-container-low border border-light-outline-variant/60 p-3 space-y-1">
-                    <p className="font-semibold text-light-primary">Admin-Assisted Identity Verification</p>
+                    <p className="font-semibold text-light-primary">Forgot Password Recovery (Gmail OTP)</p>
                     <p className="text-[11px] text-light-on-surface-variant">
-                      SMS, WhatsApp, and email OTP resets are disabled. Submit a recovery request below; once an ERI
-                      administrator verifies your identity, they issue a one-time 30-minute link so you can choose a new
-                      password privately.
+                      Verify your identity using a 6-digit one-time code delivered to your registered Gmail/email address
+                      via Resend. Previous sessions are invalidated immediately after reset.
                     </p>
                   </div>
 
-                  {recoverySubmittedMsg && (
-                    <div className="rounded-lg bg-success-container/50 border border-success/30 p-3 text-on-success-container font-medium">
-                      {recoverySubmittedMsg}
-                    </div>
+                  {forgotStep === 1 && (
+                    <form onSubmit={handleRequestForgotOtp} className="space-y-3">
+                      <div>
+                        <label className="block font-label font-semibold text-light-primary mb-1">
+                          Registered Mobile Number or Email *
+                        </label>
+                        <div className="flex gap-2">
+                          <select
+                            value={forgotCountryCode}
+                            onChange={(e) => setForgotCountryCode(e.target.value)}
+                            className="min-h-[44px] px-2 rounded-lg border border-light-outline-variant bg-light-surface-container font-mono font-bold text-xs"
+                          >
+                            <option value="+91">+91 (IN)</option>
+                            {INTL_COUNTRIES.map((c) => (
+                              <option key={c.name} value={c.code}>
+                                {c.code}
+                              </option>
+                            ))}
+                          </select>
+                          <input
+                            type="text"
+                            value={forgotIdentifier}
+                            onChange={(e) => setForgotIdentifier(e.target.value)}
+                            placeholder="10-digit mobile or registered Gmail"
+                            className="flex-1 min-h-[44px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-sm"
+                          />
+                        </div>
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={busy}
+                        className="w-full min-h-[44px] rounded-lg bg-light-primary text-light-on-primary font-label font-bold hover:bg-light-secondary disabled:opacity-60 cursor-pointer"
+                      >
+                        {busy ? 'Sending Recovery OTP...' : 'Send 6-Digit Gmail Recovery OTP →'}
+                      </button>
+                    </form>
                   )}
 
-                  <form onSubmit={handleSubmitRecoveryRequest} className="space-y-3">
-                    <div>
-                      <label className="block font-label font-semibold text-light-primary mb-1">
-                        Registered Mobile, Email, or Student ID *
-                      </label>
-                      <div className="flex gap-2">
-                        <select
-                          value={recoveryCountryCode}
-                          onChange={(e) => setRecoveryCountryCode(e.target.value)}
-                          className="min-h-[44px] px-2 rounded-lg border border-light-outline-variant bg-light-surface-container font-mono font-bold text-xs"
+                  {forgotStep === 2 && (
+                    <form onSubmit={handleVerifyForgotOtp} className="space-y-3">
+                      <div className="rounded-lg bg-light-surface-container-low border border-light-outline-variant/60 p-2.5 flex items-center justify-between gap-2">
+                        <span>
+                          OTP sent to{' '}
+                          <strong className="font-mono text-light-primary">
+                            {forgotMaskedEmail || 'registered email'}
+                          </strong>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setForgotStep(1)}
+                          className="text-light-secondary font-semibold hover:underline cursor-pointer"
                         >
-                          <option value="+91">+91 (IN)</option>
-                          {INTL_COUNTRIES.map((c) => (
-                            <option key={c.name} value={c.code}>
-                              {c.code}
-                            </option>
-                          ))}
-                        </select>
-                        <input
-                          type="text"
-                          value={recoveryIdentifier}
-                          onChange={(e) => setRecoveryIdentifier(e.target.value)}
-                          placeholder="Mobile digits, email, or ERI-2026-..."
-                          className="flex-1 min-h-[44px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-sm"
-                        />
+                          Back
+                        </button>
                       </div>
-                    </div>
-
-                    <div>
-                      <label className="block font-label font-semibold text-light-primary mb-1">
-                        Verification Note for Admin (Optional)
-                      </label>
                       <input
                         type="text"
-                        value={recoveryNote}
-                        onChange={(e) => setRecoveryNote(e.target.value)}
-                        placeholder="e.g., Guardian name or batch details to confirm identity"
-                        className="w-full min-h-[42px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-xs"
+                        inputMode="numeric"
+                        maxLength={6}
+                        value={forgotOtp}
+                        onChange={(e) => setForgotOtp(e.target.value.replace(/\D/g, ''))}
+                        placeholder="Enter 6-digit recovery OTP"
+                        className="w-full min-h-[46px] px-3 rounded-lg border border-light-outline-variant bg-light-surface font-mono text-lg tracking-[0.35em] text-center"
                       />
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] text-light-on-surface-variant">Expires in 5 minutes</span>
+                        <button
+                          type="button"
+                          disabled={busy || forgotCooldown > 0}
+                          onClick={(e) => void handleRequestForgotOtp(e)}
+                          className="font-semibold text-light-secondary hover:underline disabled:opacity-50 cursor-pointer"
+                        >
+                          {forgotCooldown > 0 ? `Resend OTP in ${forgotCooldown}s` : 'Resend OTP'}
+                        </button>
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={busy}
+                        className="w-full min-h-[44px] rounded-lg bg-light-primary text-light-on-primary font-label font-bold hover:bg-light-secondary disabled:opacity-60 cursor-pointer"
+                      >
+                        {busy ? 'Verifying OTP...' : 'Verify Recovery OTP →'}
+                      </button>
+                    </form>
+                  )}
+
+                  {forgotStep === 3 && (
+                    <form onSubmit={handleCompleteForgotReset} className="space-y-3">
+                      <div>
+                        <label className="block font-label font-semibold text-light-primary mb-1">
+                          New Password (8+ chars, upper, lower, digit &amp; symbol)
+                        </label>
+                        <div className="relative">
+                          <input
+                            type={showForgotPassword ? 'text' : 'password'}
+                            value={forgotNewPassword}
+                            onChange={(e) => setForgotNewPassword(e.target.value)}
+                            placeholder="Create new strong password"
+                            className="w-full min-h-[44px] px-3 pr-11 rounded-lg border border-light-outline-variant bg-light-surface text-sm"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowForgotPassword((v) => !v)}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 min-w-[36px] min-h-[36px] flex items-center justify-center text-light-outline cursor-pointer"
+                          >
+                            <span className="material-symbols-outlined text-lg">
+                              {showForgotPassword ? 'visibility_off' : 'visibility'}
+                            </span>
+                          </button>
+                        </div>
+                        <p className="text-[11px] text-light-on-surface-variant mt-1">
+                          Strength: <strong>{forgotPwStrength.label}</strong>
+                        </p>
+                      </div>
+                      <div>
+                        <label className="block font-label font-semibold text-light-primary mb-1">
+                          Confirm New Password
+                        </label>
+                        <input
+                          type="password"
+                          value={forgotConfirmPassword}
+                          onChange={(e) => setForgotConfirmPassword(e.target.value)}
+                          placeholder="Confirm new password"
+                          className="w-full min-h-[44px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-sm"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={busy}
+                        className="w-full min-h-[44px] rounded-lg bg-light-primary text-light-on-primary font-label font-bold hover:bg-light-secondary disabled:opacity-60 cursor-pointer"
+                      >
+                        {busy ? 'Resetting Password...' : 'Save New Password'}
+                      </button>
+                    </form>
+                  )}
+
+                  {/* Collapsible Admin-Assisted Fallback */}
+                  <div className="pt-2 border-t border-light-outline-variant/50 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <button
+                        type="button"
+                        onClick={() => setShowAdminAssistedFallback((v) => !v)}
+                        className="text-[11px] text-light-on-surface-variant hover:text-light-primary underline cursor-pointer"
+                      >
+                        {showAdminAssistedFallback
+                          ? 'Hide Admin-Assisted Recovery'
+                          : 'No access to your email? Request Admin-Assisted Recovery'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowTokenCompletePanel(true)}
+                        className="text-[11px] text-light-secondary font-semibold hover:underline cursor-pointer"
+                      >
+                        Have Admin Approval Token? →
+                      </button>
                     </div>
 
-                    <button
-                      type="submit"
-                      disabled={busy}
-                      className="w-full min-h-[44px] rounded-lg bg-light-primary text-light-on-primary font-label font-bold hover:bg-light-secondary disabled:opacity-60 cursor-pointer"
-                    >
-                      {busy ? 'Submitting Request...' : 'Request Admin Password Recovery'}
-                    </button>
-                  </form>
-
-                  <div className="flex justify-end">
-                    <button
-                      type="button"
-                      onClick={() => setShowTokenCompletePanel(true)}
-                      className="text-light-secondary font-semibold hover:underline cursor-pointer"
-                    >
-                      Already received an Admin Approval Link / Token? Complete Reset →
-                    </button>
+                    {showAdminAssistedFallback && (
+                      <form onSubmit={handleSubmitRecoveryRequest} className="space-y-2.5 pt-1">
+                        {recoverySubmittedMsg && (
+                          <div className="rounded-lg bg-success-container/50 border border-success/30 p-2.5 text-on-success-container font-medium">
+                            {recoverySubmittedMsg}
+                          </div>
+                        )}
+                        <div className="flex gap-2">
+                          <select
+                            value={recoveryCountryCode}
+                            onChange={(e) => setRecoveryCountryCode(e.target.value)}
+                            className="min-h-[40px] px-2 rounded-lg border border-light-outline-variant bg-light-surface-container font-mono font-bold text-xs"
+                          >
+                            <option value="+91">+91</option>
+                            {INTL_COUNTRIES.map((c) => (
+                              <option key={c.name} value={c.code}>
+                                {c.code}
+                              </option>
+                            ))}
+                          </select>
+                          <input
+                            type="text"
+                            value={recoveryIdentifier}
+                            onChange={(e) => setRecoveryIdentifier(e.target.value)}
+                            placeholder="Mobile, email, or ERI-2026-..."
+                            className="flex-1 min-h-[40px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-xs"
+                          />
+                        </div>
+                        <input
+                          type="text"
+                          value={recoveryNote}
+                          onChange={(e) => setRecoveryNote(e.target.value)}
+                          placeholder="Verification note for admin (optional)"
+                          className="w-full min-h-[40px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-xs"
+                        />
+                        <button
+                          type="submit"
+                          disabled={busy}
+                          className="w-full min-h-[40px] rounded-lg border border-light-outline-variant font-label font-semibold text-light-primary hover:bg-light-surface-container cursor-pointer"
+                        >
+                          {busy ? 'Submitting...' : 'Submit Admin Recovery Request'}
+                        </button>
+                      </form>
+                    )}
                   </div>
                 </div>
               )}
@@ -1407,9 +1757,20 @@ export const LoginPage: React.FC = () => {
                     )}
 
                     <div>
-                      <label className="block font-label text-xs font-semibold text-light-primary mb-1">
-                        Password
-                      </label>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="block font-label text-xs font-semibold text-light-primary">Password</label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setStudentMode('forgot');
+                            setForgotStep(1);
+                            clearFeedback();
+                          }}
+                          className="text-[11px] font-semibold text-light-secondary hover:underline cursor-pointer"
+                        >
+                          Forgot Password?
+                        </button>
+                      </div>
                       <div className="relative">
                         <input
                           type={showIntlPassword ? 'text' : 'password'}
@@ -1429,6 +1790,15 @@ export const LoginPage: React.FC = () => {
                         </button>
                       </div>
                     </div>
+
+                    <label className="inline-flex items-center gap-2 text-xs cursor-pointer text-light-on-surface-variant">
+                      <input
+                        type="checkbox"
+                        checked={rememberMe}
+                        onChange={(e) => setRememberMe(e.target.checked)}
+                      />
+                      <span>Remember me (7 days)</span>
+                    </label>
 
                     <button
                       type="submit"
@@ -1622,51 +1992,45 @@ export const LoginPage: React.FC = () => {
           )}
 
           {/* ================================================================
-              TEACHER TAB (GOOGLE + EMAIL / MOBILE ARGON2ID PASSWORD)
+              TEACHER TAB (MOBILE/EMAIL + PASSWORD & GMAIL OTP ACTIVATION/RECOVERY)
               ================================================================ */}
           {roleTab === 'teacher' && (
             <div className="space-y-4">
-              <div className="flex items-center justify-between gap-2 text-xs">
-                <div className="flex gap-2">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                {(
+                  [
+                    { id: 'signin', label: 'Faculty Sign In' },
+                    { id: 'activate', label: 'Activate Account (Gmail OTP)' },
+                    { id: 'forgot', label: 'Forgot Password' },
+                  ] as const
+                ).map((m) => (
                   <button
+                    key={m.id}
                     type="button"
                     onClick={() => {
-                      setTeacherMode('signin');
-                      setAuthError(null);
-                      setRecoverySubmittedMsg(null);
+                      setTeacherMode(m.id);
+                      setActivateStep(1);
+                      setForgotStep(1);
+                      setShowAdminAssistedFallback(false);
+                      clearFeedback();
                     }}
                     className={`px-3 min-h-[34px] rounded-full font-label font-semibold cursor-pointer ${
-                      teacherMode === 'signin'
+                      teacherMode === m.id
                         ? 'bg-light-primary text-light-on-primary'
                         : 'bg-light-surface-container text-light-on-surface-variant'
                     }`}
                   >
-                    Faculty Sign In
+                    {m.label}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTeacherMode('forgot');
-                      setAuthError(null);
-                      setRecoverySubmittedMsg(null);
-                    }}
-                    className={`px-3 min-h-[34px] rounded-full font-label font-semibold cursor-pointer ${
-                      teacherMode === 'forgot'
-                        ? 'bg-light-primary text-light-on-primary'
-                        : 'bg-light-surface-container text-light-on-surface-variant'
-                    }`}
-                  >
-                    Forgot / Onboarding Link
-                  </button>
-                </div>
+                ))}
               </div>
 
-              {teacherMode === 'signin' ? (
+              {teacherMode === 'signin' && (
                 <>
                   <form onSubmit={handleTeacherPasswordLogin} className="space-y-3">
                     <div>
                       <label className="block font-label text-xs font-semibold text-light-primary mb-1">
-                        Faculty Email or Mobile Number
+                        Registered Mobile Number or Faculty Email
                       </label>
                       <div className="flex gap-2">
                         <select
@@ -1686,13 +2050,26 @@ export const LoginPage: React.FC = () => {
                           type="text"
                           value={teacherIdentifier}
                           onChange={(e) => setTeacherIdentifier(e.target.value)}
-                          placeholder="faculty@eri.edu.in or 10-digit mobile"
+                          placeholder="10-digit mobile or faculty@gmail.com"
                           className="flex-1 min-h-[44px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-sm"
                         />
                       </div>
                     </div>
                     <div>
-                      <label className="block font-label text-xs font-semibold text-light-primary mb-1">Password</label>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="block font-label text-xs font-semibold text-light-primary">Password</label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTeacherMode('forgot');
+                            setForgotStep(1);
+                            clearFeedback();
+                          }}
+                          className="text-[11px] font-semibold text-light-secondary hover:underline cursor-pointer"
+                        >
+                          Forgot Password?
+                        </button>
+                      </div>
                       <div className="relative">
                         <input
                           type={showTeacherPassword ? 'text' : 'password'}
@@ -1712,6 +2089,14 @@ export const LoginPage: React.FC = () => {
                         </button>
                       </div>
                     </div>
+                    <label className="inline-flex items-center gap-2 text-xs cursor-pointer text-light-on-surface-variant">
+                      <input
+                        type="checkbox"
+                        checked={rememberMe}
+                        onChange={(e) => setRememberMe(e.target.checked)}
+                      />
+                      <span>Remember me (7 days)</span>
+                    </label>
                     <button
                       type="submit"
                       disabled={busy}
@@ -1737,73 +2122,319 @@ export const LoginPage: React.FC = () => {
                     <span>{busy ? 'Authenticating...' : 'Continue with Google (Teacher)'}</span>
                   </button>
                 </>
-              ) : (
-                <div className="space-y-3 text-xs">
-                  <div className="rounded-lg bg-light-surface-container-low border border-light-outline-variant/60 p-3 space-y-1">
-                    <p className="font-semibold text-light-primary">Faculty Password Setup &amp; Admin Recovery</p>
+              )}
+
+              {teacherMode === 'activate' && (
+                <div className="space-y-4">
+                  <div className="rounded-lg bg-light-surface-container-low border border-light-outline-variant/60 p-3 text-xs space-y-1">
+                    <p className="font-semibold text-light-primary">
+                      First-Time Faculty / Branch Staff Account Activation
+                    </p>
                     <p className="text-[11px] text-light-on-surface-variant">
-                      New teachers use their one-time administrator onboarding link to choose a password. If you forgot
-                      an existing password, submit a verification request to Super Admin.
+                      Enter your pre-registered mobile number to receive a 6-digit OTP at your registered Gmail address
+                      and create your personal Argon2id password.
                     </p>
                   </div>
 
-                  {recoverySubmittedMsg && (
-                    <div className="rounded-lg bg-success-container/50 border border-success/30 p-3 text-on-success-container font-medium">
-                      {recoverySubmittedMsg}
-                    </div>
+                  {activateStep === 1 && (
+                    <form onSubmit={handleRequestActivationOtp} className="space-y-3 text-xs">
+                      <div className="flex gap-2">
+                        <select
+                          value={activateCountryCode}
+                          onChange={(e) => setActivateCountryCode(e.target.value)}
+                          className="min-h-[44px] px-2 rounded-lg border border-light-outline-variant bg-light-surface-container font-mono font-bold text-xs"
+                        >
+                          <option value="+91">+91</option>
+                          {INTL_COUNTRIES.map((c) => (
+                            <option key={c.name} value={c.code}>
+                              {c.code}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="tel"
+                          required
+                          value={activatePhone}
+                          onChange={(e) => setActivatePhone(e.target.value.replace(/\D/g, ''))}
+                          placeholder="Registered 10-digit mobile number"
+                          className="flex-1 min-h-[44px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-sm font-mono"
+                        />
+                      </div>
+                      <input
+                        type="email"
+                        value={activateEmailConfirm}
+                        onChange={(e) => setActivateEmailConfirm(e.target.value)}
+                        placeholder="Optional email confirmation"
+                        className="w-full min-h-[42px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-xs"
+                      />
+                      <button
+                        type="submit"
+                        disabled={busy}
+                        className="w-full min-h-[44px] rounded-lg bg-light-primary text-light-on-primary font-label font-bold hover:bg-light-secondary disabled:opacity-60 cursor-pointer"
+                      >
+                        {busy ? 'Sending Gmail OTP...' : 'Send 6-Digit Faculty Activation OTP →'}
+                      </button>
+                    </form>
                   )}
 
-                  <form onSubmit={handleSubmitRecoveryRequest} className="space-y-3">
-                    <input
-                      type="text"
-                      value={recoveryIdentifier}
-                      onChange={(e) => setRecoveryIdentifier(e.target.value)}
-                      placeholder="Registered faculty email or mobile"
-                      className="w-full min-h-[42px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-sm"
-                    />
-                    <input
-                      type="text"
-                      value={recoveryNote}
-                      onChange={(e) => setRecoveryNote(e.target.value)}
-                      placeholder="Optional note (e.g., Campus branch & subject)"
-                      className="w-full min-h-[40px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-xs"
-                    />
-                    <button
-                      type="submit"
-                      disabled={busy}
-                      className="w-full min-h-[42px] rounded-lg bg-light-primary text-light-on-primary font-label font-bold hover:bg-light-secondary cursor-pointer"
-                    >
-                      {busy ? 'Sending Request...' : 'Request Faculty Recovery Approval'}
-                    </button>
-                  </form>
+                  {activateStep === 2 && (
+                    <form onSubmit={handleVerifyActivationOtp} className="space-y-3 text-xs">
+                      <div className="rounded-lg bg-light-surface-container-low border border-light-outline-variant/60 p-2.5 flex items-center justify-between">
+                        <span>
+                          Sent to{' '}
+                          <strong className="font-mono text-light-primary">
+                            {activateMaskedEmail || 'registered email'}
+                          </strong>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setActivateStep(1)}
+                          className="text-light-secondary font-semibold hover:underline cursor-pointer"
+                        >
+                          Back
+                        </button>
+                      </div>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        value={activateOtp}
+                        onChange={(e) => setActivateOtp(e.target.value.replace(/\D/g, ''))}
+                        placeholder="Enter 6-digit OTP"
+                        className="w-full min-h-[46px] px-3 rounded-lg border border-light-outline-variant bg-light-surface font-mono text-lg tracking-[0.35em] text-center"
+                      />
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          disabled={busy || activateCooldown > 0}
+                          onClick={(e) => void handleRequestActivationOtp(e)}
+                          className="font-semibold text-light-secondary hover:underline disabled:opacity-50 cursor-pointer"
+                        >
+                          {activateCooldown > 0 ? `Resend OTP in ${activateCooldown}s` : 'Resend OTP'}
+                        </button>
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={busy}
+                        className="w-full min-h-[44px] rounded-lg bg-light-primary text-light-on-primary font-label font-bold hover:bg-light-secondary cursor-pointer"
+                      >
+                        {busy ? 'Verifying...' : 'Verify Gmail OTP →'}
+                      </button>
+                    </form>
+                  )}
 
-                  <div className="flex justify-end">
+                  {activateStep === 3 && (
+                    <form onSubmit={handleCompleteActivation} className="space-y-3 text-xs">
+                      <input
+                        type={showActivatePassword ? 'text' : 'password'}
+                        value={activatePassword}
+                        onChange={(e) => setActivatePassword(e.target.value)}
+                        placeholder="Create strong password (8+ chars, mixed case, digit, symbol)"
+                        className="w-full min-h-[44px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-sm"
+                      />
+                      <p className="text-[11px] text-light-on-surface-variant">
+                        Strength: <strong>{activatePwStrength.label}</strong>
+                      </p>
+                      <input
+                        type="password"
+                        value={activateConfirmPassword}
+                        onChange={(e) => setActivateConfirmPassword(e.target.value)}
+                        placeholder="Confirm personal password"
+                        className="w-full min-h-[44px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-sm"
+                      />
+                      <button
+                        type="submit"
+                        disabled={busy}
+                        className="w-full min-h-[44px] rounded-lg bg-light-primary text-light-on-primary font-label font-bold hover:bg-light-secondary cursor-pointer"
+                      >
+                        {busy ? 'Activating...' : 'Activate Faculty Account & Sign In'}
+                      </button>
+                    </form>
+                  )}
+                </div>
+              )}
+
+              {teacherMode === 'forgot' && (
+                <div className="space-y-3 text-xs">
+                  <div className="rounded-lg bg-light-surface-container-low border border-light-outline-variant/60 p-3 space-y-1">
+                    <p className="font-semibold text-light-primary">Faculty Password Recovery (Gmail OTP)</p>
+                    <p className="text-[11px] text-light-on-surface-variant">
+                      Verify your identity via a 6-digit OTP sent to your registered faculty Gmail address.
+                    </p>
+                  </div>
+
+                  {forgotStep === 1 && (
+                    <form onSubmit={handleRequestForgotOtp} className="space-y-3">
+                      <div className="flex gap-2">
+                        <select
+                          value={forgotCountryCode}
+                          onChange={(e) => setForgotCountryCode(e.target.value)}
+                          className="min-h-[44px] px-2 rounded-lg border border-light-outline-variant bg-light-surface-container font-mono font-bold text-xs"
+                        >
+                          <option value="+91">+91</option>
+                          {INTL_COUNTRIES.map((c) => (
+                            <option key={c.name} value={c.code}>
+                              {c.code}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="text"
+                          value={forgotIdentifier}
+                          onChange={(e) => setForgotIdentifier(e.target.value)}
+                          placeholder="Registered faculty mobile or email"
+                          className="flex-1 min-h-[44px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-sm"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={busy}
+                        className="w-full min-h-[44px] rounded-lg bg-light-primary text-light-on-primary font-label font-bold hover:bg-light-secondary cursor-pointer"
+                      >
+                        {busy ? 'Sending OTP...' : 'Send 6-Digit Faculty Recovery OTP →'}
+                      </button>
+                    </form>
+                  )}
+
+                  {forgotStep === 2 && (
+                    <form onSubmit={handleVerifyForgotOtp} className="space-y-3">
+                      <div className="rounded-lg bg-light-surface-container-low border border-light-outline-variant/60 p-2.5 flex items-center justify-between">
+                        <span>
+                          Sent to{' '}
+                          <strong className="font-mono text-light-primary">
+                            {forgotMaskedEmail || 'registered email'}
+                          </strong>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setForgotStep(1)}
+                          className="text-light-secondary font-semibold hover:underline cursor-pointer"
+                        >
+                          Back
+                        </button>
+                      </div>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        value={forgotOtp}
+                        onChange={(e) => setForgotOtp(e.target.value.replace(/\D/g, ''))}
+                        placeholder="Enter 6-digit recovery OTP"
+                        className="w-full min-h-[46px] px-3 rounded-lg border border-light-outline-variant bg-light-surface font-mono text-lg tracking-[0.35em] text-center"
+                      />
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          disabled={busy || forgotCooldown > 0}
+                          onClick={(e) => void handleRequestForgotOtp(e)}
+                          className="font-semibold text-light-secondary hover:underline disabled:opacity-50 cursor-pointer"
+                        >
+                          {forgotCooldown > 0 ? `Resend OTP in ${forgotCooldown}s` : 'Resend OTP'}
+                        </button>
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={busy}
+                        className="w-full min-h-[44px] rounded-lg bg-light-primary text-light-on-primary font-label font-bold hover:bg-light-secondary cursor-pointer"
+                      >
+                        {busy ? 'Verifying...' : 'Verify Recovery OTP →'}
+                      </button>
+                    </form>
+                  )}
+
+                  {forgotStep === 3 && (
+                    <form onSubmit={handleCompleteForgotReset} className="space-y-3">
+                      <input
+                        type={showForgotPassword ? 'text' : 'password'}
+                        value={forgotNewPassword}
+                        onChange={(e) => setForgotNewPassword(e.target.value)}
+                        placeholder="New strong password (8+ chars)"
+                        className="w-full min-h-[44px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-sm"
+                      />
+                      <p className="text-[11px] text-light-on-surface-variant">
+                        Strength: <strong>{forgotPwStrength.label}</strong>
+                      </p>
+                      <input
+                        type="password"
+                        value={forgotConfirmPassword}
+                        onChange={(e) => setForgotConfirmPassword(e.target.value)}
+                        placeholder="Confirm new password"
+                        className="w-full min-h-[44px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-sm"
+                      />
+                      <button
+                        type="submit"
+                        disabled={busy}
+                        className="w-full min-h-[44px] rounded-lg bg-light-primary text-light-on-primary font-label font-bold hover:bg-light-secondary cursor-pointer"
+                      >
+                        {busy ? 'Saving...' : 'Reset Faculty Password'}
+                      </button>
+                    </form>
+                  )}
+
+                  <div className="pt-2 border-t border-light-outline-variant/50 flex items-center justify-between">
+                    <button
+                      type="button"
+                      onClick={() => setShowAdminAssistedFallback((v) => !v)}
+                      className="text-[11px] text-light-on-surface-variant underline cursor-pointer"
+                    >
+                      {showAdminAssistedFallback ? 'Hide Admin Fallback' : 'Request Admin-Assisted Recovery'}
+                    </button>
                     <button
                       type="button"
                       onClick={() => setShowTokenCompletePanel(true)}
-                      className="text-light-secondary font-semibold hover:underline cursor-pointer"
+                      className="text-[11px] text-light-secondary font-semibold hover:underline cursor-pointer"
                     >
-                      Have Onboarding / Approval Token? Set Password →
+                      Have Approval Token? →
                     </button>
                   </div>
+
+                  {showAdminAssistedFallback && (
+                    <form onSubmit={handleSubmitRecoveryRequest} className="space-y-2.5 pt-1">
+                      {recoverySubmittedMsg && (
+                        <div className="rounded-lg bg-success-container/50 border border-success/30 p-2.5 text-on-success-container font-medium">
+                          {recoverySubmittedMsg}
+                        </div>
+                      )}
+                      <input
+                        type="text"
+                        value={recoveryIdentifier}
+                        onChange={(e) => setRecoveryIdentifier(e.target.value)}
+                        placeholder="Registered faculty email or mobile"
+                        className="w-full min-h-[40px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-xs"
+                      />
+                      <input
+                        type="text"
+                        value={recoveryNote}
+                        onChange={(e) => setRecoveryNote(e.target.value)}
+                        placeholder="Optional note (e.g., Campus branch & subject)"
+                        className="w-full min-h-[40px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-xs"
+                      />
+                      <button
+                        type="submit"
+                        disabled={busy}
+                        className="w-full min-h-[40px] rounded-lg border border-light-outline-variant font-label font-semibold text-light-primary cursor-pointer"
+                      >
+                        {busy ? 'Sending Request...' : 'Request Admin Recovery Approval'}
+                      </button>
+                    </form>
+                  )}
                 </div>
               )}
             </div>
           )}
 
           {/* ================================================================
-              ADMIN TAB (+91 7319785754 SUPER ADMIN + GOOGLE BOOTSTRAP)
+              ADMIN TAB (+91 7319785754 SUPER ADMIN + GMAIL OTP RECOVERY)
               ================================================================ */}
           {roleTab === 'admin' && (
             <div className="space-y-4">
               <div className="rounded-lg bg-light-surface-container-low border border-light-outline-variant/60 p-3 text-xs flex items-center justify-between gap-2">
                 <div>
                   <p className="font-semibold text-light-primary">
-                    {adminStatus.initialized ? 'Super Admin Mobile Login' : 'Initial Super Admin Setup Required'}
+                    {adminStatus.initialized ? 'Super Admin & Staff Login' : 'Initial Super Admin Setup Required'}
                   </p>
                   <p className="text-[11px] text-light-on-surface-variant">
-                    Authorized ID: <span className="font-mono font-bold">{adminStatus.maskedMobile}</span> • Public
-                    admin signup disabled
+                    Authorized ID: <span className="font-mono font-bold">{adminStatus.maskedMobile}</span> • No OTP on normal login
                   </p>
                 </div>
                 {adminStatus.initialized && (
@@ -1811,11 +2442,12 @@ export const LoginPage: React.FC = () => {
                     type="button"
                     onClick={() => {
                       setAdminMode((m) => (m === 'signin' ? 'forgot' : 'signin'));
-                      setAuthError(null);
+                      setForgotStep(1);
+                      clearFeedback();
                     }}
                     className="text-[11px] font-label font-semibold text-light-secondary hover:underline shrink-0 cursor-pointer"
                   >
-                    {adminMode === 'signin' ? 'Recovery Policy' : 'Back to Sign In'}
+                    {adminMode === 'signin' ? 'Forgot Password (Gmail OTP)' : 'Back to Sign In'}
                   </button>
                 )}
               </div>
@@ -1899,7 +2531,7 @@ export const LoginPage: React.FC = () => {
                 <form onSubmit={handleAdminMobileLogin} className="space-y-3 text-xs">
                   <div>
                     <label className="block font-label font-semibold text-light-primary mb-1">
-                      Admin Mobile (+91) or Branch Manager Email
+                      Admin Mobile (+91) or Email
                     </label>
                     <div className="flex gap-2">
                       <span className="min-h-[44px] px-3 rounded-lg border border-light-outline-variant bg-light-surface-container flex items-center font-mono font-bold">
@@ -1909,7 +2541,7 @@ export const LoginPage: React.FC = () => {
                         type="text"
                         value={adminPhone}
                         onChange={(e) => setAdminPhone(e.target.value)}
-                        placeholder="7319785754 or manager@eri.edu.in"
+                        placeholder="7319785754 or educationrevolution90@gmail.com"
                         className="flex-1 min-h-[44px] px-3 rounded-lg border border-light-outline-variant bg-light-surface font-mono text-sm"
                       />
                     </div>
@@ -1937,6 +2569,14 @@ export const LoginPage: React.FC = () => {
                       </button>
                     </div>
                   </div>
+                  <label className="inline-flex items-center gap-2 cursor-pointer text-light-on-surface-variant">
+                    <input
+                      type="checkbox"
+                      checked={rememberMe}
+                      onChange={(e) => setRememberMe(e.target.checked)}
+                    />
+                    <span>Remember me (7 days)</span>
+                  </label>
                   <button
                     type="submit"
                     disabled={busy}
@@ -1946,16 +2586,111 @@ export const LoginPage: React.FC = () => {
                   </button>
                 </form>
               ) : (
-                <div className="rounded-xl bg-light-surface-container-low border border-light-outline-variant/60 p-4 space-y-2.5 text-xs">
-                  <p className="font-title font-bold text-light-primary">
-                    Super Admin Security &amp; Recovery Policy
-                  </p>
-                  <p className="text-light-on-surface-variant leading-relaxed">
-                    SMS/WhatsApp OTP recovery is permanently disabled to protect Super Admin access against SIM-swap and
-                    interception attacks. If you need to rotate your Super Admin password while signed out, sign in via
-                    the Bootstrap Google Admin button below (<span className="font-mono">educationrevolution90@gmail.com</span>) or
-                    update from the signed-in Admin Dashboard.
-                  </p>
+                <div className="space-y-3 text-xs">
+                  <div className="rounded-lg bg-light-surface-container-low border border-light-outline-variant/60 p-3 space-y-1">
+                    <p className="font-title font-bold text-light-primary">
+                      Administrator Recovery via Registered Gmail OTP
+                    </p>
+                    <p className="text-[11px] text-light-on-surface-variant">
+                      SMS OTP recovery is disabled. Request a 6-digit recovery code sent strictly to your verified
+                      administrator Gmail address (<span className="font-mono">educationrevolution90@gmail.com</span> or
+                      Branch Manager email).
+                    </p>
+                  </div>
+
+                  {forgotStep === 1 && (
+                    <form onSubmit={handleRequestForgotOtp} className="space-y-3">
+                      <input
+                        type="text"
+                        value={forgotIdentifier}
+                        onChange={(e) => setForgotIdentifier(e.target.value)}
+                        placeholder="7319785754 or educationrevolution90@gmail.com"
+                        className="w-full min-h-[44px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-sm font-mono"
+                      />
+                      <button
+                        type="submit"
+                        disabled={busy}
+                        className="w-full min-h-[44px] rounded-lg bg-light-primary text-light-on-primary font-label font-bold hover:bg-light-secondary cursor-pointer"
+                      >
+                        {busy ? 'Sending Gmail OTP...' : 'Send 6-Digit Admin Recovery OTP →'}
+                      </button>
+                    </form>
+                  )}
+
+                  {forgotStep === 2 && (
+                    <form onSubmit={handleVerifyForgotOtp} className="space-y-3">
+                      <div className="rounded-lg bg-light-surface-container-low border border-light-outline-variant/60 p-2.5 flex items-center justify-between">
+                        <span>
+                          Sent to{' '}
+                          <strong className="font-mono text-light-primary">
+                            {forgotMaskedEmail || 'registered email'}
+                          </strong>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setForgotStep(1)}
+                          className="text-light-secondary font-semibold hover:underline cursor-pointer"
+                        >
+                          Back
+                        </button>
+                      </div>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        value={forgotOtp}
+                        onChange={(e) => setForgotOtp(e.target.value.replace(/\D/g, ''))}
+                        placeholder="Enter 6-digit OTP"
+                        className="w-full min-h-[46px] px-3 rounded-lg border border-light-outline-variant bg-light-surface font-mono text-lg tracking-[0.35em] text-center"
+                      />
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          disabled={busy || forgotCooldown > 0}
+                          onClick={(e) => void handleRequestForgotOtp(e)}
+                          className="font-semibold text-light-secondary hover:underline disabled:opacity-50 cursor-pointer"
+                        >
+                          {forgotCooldown > 0 ? `Resend OTP in ${forgotCooldown}s` : 'Resend OTP'}
+                        </button>
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={busy}
+                        className="w-full min-h-[44px] rounded-lg bg-light-primary text-light-on-primary font-label font-bold hover:bg-light-secondary cursor-pointer"
+                      >
+                        {busy ? 'Verifying...' : 'Verify Admin OTP →'}
+                      </button>
+                    </form>
+                  )}
+
+                  {forgotStep === 3 && (
+                    <form onSubmit={handleCompleteForgotReset} className="space-y-3">
+                      <input
+                        type={showForgotPassword ? 'text' : 'password'}
+                        value={forgotNewPassword}
+                        onChange={(e) => setForgotNewPassword(e.target.value)}
+                        placeholder="New Super Admin password (8+ chars)"
+                        className="w-full min-h-[44px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-sm"
+                      />
+                      <p className="text-[11px] text-light-on-surface-variant">
+                        Strength: <strong>{forgotPwStrength.label}</strong>
+                      </p>
+                      <input
+                        type="password"
+                        value={forgotConfirmPassword}
+                        onChange={(e) => setForgotConfirmPassword(e.target.value)}
+                        placeholder="Confirm new password"
+                        className="w-full min-h-[44px] px-3 rounded-lg border border-light-outline-variant bg-light-surface text-sm"
+                      />
+                      <button
+                        type="submit"
+                        disabled={busy}
+                        className="w-full min-h-[44px] rounded-lg bg-light-primary text-light-on-primary font-label font-bold hover:bg-light-secondary cursor-pointer"
+                      >
+                        {busy ? 'Updating...' : 'Reset Administrator Password'}
+                      </button>
+                    </form>
+                  )}
                 </div>
               )}
 

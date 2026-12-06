@@ -263,12 +263,30 @@ export async function setupSuperAdmin(params: {
   return res;
 }
 
+export async function loginWithMobilePassword(params: {
+  phoneNumber?: string;
+  identifier?: string;
+  email?: string;
+  countryCode?: string;
+  password: string;
+  rememberMe?: boolean;
+  role?: string;
+}): Promise<{ token: string; csrfToken?: string; user: UserAccountProfile }> {
+  const res = await apiJson<{ token: string; csrfToken?: string; user: UserAccountProfile }>('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+  setApiSessionToken(res.token);
+  return res;
+}
+
 export async function loginAdminWithMobile(params: {
   phoneNumber?: string;
   identifier?: string;
   email?: string;
   countryCode?: string;
   password: string;
+  rememberMe?: boolean;
 }): Promise<{ token: string; csrfToken?: string; user: UserAccountProfile }> {
   const res = await apiJson<{ token: string; csrfToken?: string; user: UserAccountProfile }>('/api/auth/admin/login', {
     method: 'POST',
@@ -279,42 +297,16 @@ export async function loginAdminWithMobile(params: {
 }
 
 // ============================================================================
-// MODULE 2 & 3: TEACHER, INDIAN & INTERNATIONAL STUDENT AUTH (NO OTP)
+// MODULE 2 & 3: TEACHER, STUDENT & INTERNATIONAL AUTH + GMAIL OTP ACTIVATION/RECOVERY
 // ============================================================================
 
 export async function loginTeacherWithPassword(params: {
   identifier: string;
   countryCode?: string;
   password: string;
+  rememberMe?: boolean;
 }): Promise<{ token: string; csrfToken?: string; user: UserAccountProfile }> {
   const res = await apiJson<{ token: string; csrfToken?: string; user: UserAccountProfile }>('/api/auth/teacher/login', {
-    method: 'POST',
-    body: JSON.stringify(params),
-  });
-  setApiSessionToken(res.token);
-  return res;
-}
-
-export async function registerIndianStudent(params: {
-  fullName: string;
-  phoneNumber: string;
-  countryCode: string;
-  email?: string;
-  guardianName: string;
-  classId: string;
-  subject: string;
-  branchId: BranchId;
-  academicSession: string;
-  password: string;
-  confirmPassword: string;
-}): Promise<{ token: string; csrfToken?: string; studentId: string; applicationId: string; user: UserAccountProfile }> {
-  const res = await apiJson<{
-    token: string;
-    csrfToken?: string;
-    studentId: string;
-    applicationId: string;
-    user: UserAccountProfile;
-  }>('/api/auth/student/register', {
     method: 'POST',
     body: JSON.stringify(params),
   });
@@ -326,6 +318,7 @@ export async function loginIndianStudent(params: {
   phoneNumber: string;
   countryCode: string;
   password: string;
+  rememberMe?: boolean;
 }): Promise<{ token: string; csrfToken?: string; user: UserAccountProfile }> {
   const res = await apiJson<{ token: string; csrfToken?: string; user: UserAccountProfile }>('/api/auth/student/login', {
     method: 'POST',
@@ -333,6 +326,123 @@ export async function loginIndianStudent(params: {
   });
   setApiSessionToken(res.token);
   return res;
+}
+
+export async function requestAccountActivationOtp(params: {
+  phoneNumber: string;
+  countryCode?: string;
+  email?: string;
+}): Promise<{
+  sent: boolean;
+  challengeId: string;
+  maskedEmail?: string;
+  expiresInSeconds: number;
+  cooldownSeconds: number;
+  message: string;
+}> {
+  return apiJson('/api/auth/activate/request-otp', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
+export async function verifyAccountActivationOtp(params: {
+  challengeId: string;
+  phoneNumber: string;
+  countryCode?: string;
+  otpCode: string;
+}): Promise<{
+  verified: boolean;
+  verificationToken: string;
+  displayName?: string;
+  role?: string;
+}> {
+  return apiJson('/api/auth/activate/verify-otp', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
+export async function completeAccountActivation(params: {
+  verificationToken: string;
+  phoneNumber: string;
+  countryCode?: string;
+  password: string;
+  confirmPassword: string;
+  rememberMe?: boolean;
+}): Promise<{
+  activated: boolean;
+  token: string;
+  csrfToken?: string;
+  user: UserAccountProfile;
+}> {
+  const res = await apiJson<{
+    activated: boolean;
+    token: string;
+    csrfToken?: string;
+    user: UserAccountProfile;
+  }>('/api/auth/activate/complete', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+  setApiSessionToken(res.token);
+  return res;
+}
+
+export async function requestForgotPasswordOtp(params: {
+  phoneNumber?: string;
+  countryCode?: string;
+  email?: string;
+  identifier?: string;
+}): Promise<{
+  sent: boolean;
+  challengeId: string;
+  maskedEmail?: string;
+  expiresInSeconds: number;
+  cooldownSeconds: number;
+  message: string;
+}> {
+  return apiJson('/api/auth/forgot-password/request-otp', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
+export async function verifyForgotPasswordOtp(params: {
+  challengeId: string;
+  phoneNumber?: string;
+  countryCode?: string;
+  email?: string;
+  identifier?: string;
+  otpCode: string;
+}): Promise<{
+  verified: boolean;
+  resetToken: string;
+}> {
+  return apiJson('/api/auth/forgot-password/verify-otp', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
+export async function resetPasswordWithEmailOtp(params: {
+  resetToken: string;
+  phoneNumber?: string;
+  countryCode?: string;
+  email?: string;
+  identifier?: string;
+  newPassword: string;
+  confirmPassword: string;
+}): Promise<{
+  reset: boolean;
+  sessionsRevoked: boolean;
+  role: string;
+  message: string;
+}> {
+  return apiJson('/api/auth/forgot-password/reset', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
 }
 
 export async function registerInternationalStudent(params: {
@@ -368,6 +478,7 @@ export async function loginInternationalStudent(params: {
   phoneNumber?: string;
   countryCode?: string;
   password: string;
+  rememberMe?: boolean;
 }): Promise<{ token: string; csrfToken?: string; user: UserAccountProfile }> {
   const res = await apiJson<{ token: string; csrfToken?: string; user: UserAccountProfile }>(
     '/api/auth/international/login',
@@ -607,8 +718,9 @@ export async function fetchAdminStudents(includeArchived = false): Promise<{ stu
 export async function createAdminStudentApi(payload: {
   fullName: string;
   guardianName?: string;
-  email?: string;
-  phoneNumber?: string;
+  admissionNumber?: string;
+  email: string;
+  phoneNumber: string;
   countryCode?: string;
   branchId: BranchId;
   classId: string;
@@ -628,10 +740,10 @@ export async function createAdminStudentApi(payload: {
 }): Promise<{
   created: boolean;
   studentId: string;
+  admissionNumber?: string | null;
   uid: string;
   student: Record<string, unknown>;
-  temporaryPassword: string;
-  mustChangePassword: boolean;
+  activationStatus: 'pending_activation' | 'active';
   batchCapacityWarning?: string | null;
 }> {
   return apiJson('/api/admin/students', {
@@ -909,8 +1021,8 @@ export async function fetchAdminTeachers(): Promise<{ teachers: TeacherAccountSu
 
 export async function createAdminTeacher(payload: {
   fullName: string;
-  email?: string;
-  phoneNumber?: string;
+  email: string;
+  phoneNumber: string;
   countryCode?: string;
   subject?: string;
   branchId: BranchId;
@@ -919,9 +1031,7 @@ export async function createAdminTeacher(payload: {
 }): Promise<{
   created: boolean;
   teacher: TeacherAccountSummary;
-  onboardingToken: string;
-  onboardingPath: string;
-  expiresAt: number;
+  activationStatus: 'pending_activation' | 'active';
 }> {
   return apiJson('/api/admin/teachers', {
     method: 'POST',
@@ -987,20 +1097,16 @@ export async function fetchAdminStaffApi(): Promise<{ staff: TeacherAccountSumma
 export async function createAdminStaffApi(payload: {
   role: 'branch_manager' | 'teacher';
   fullName: string;
-  email?: string;
-  phoneNumber?: string;
+  email: string;
+  phoneNumber: string;
   countryCode?: string;
   subject?: string;
   branchId: BranchId;
   permissions?: string[];
-  issueTemporaryPassword?: boolean;
 }): Promise<{
   created: boolean;
   staff: TeacherAccountSummary;
-  temporaryPassword?: string;
-  onboardingToken?: string;
-  onboardingPath?: string;
-  expiresAt?: number;
+  activationStatus: 'pending_activation' | 'active';
 }> {
   return apiJson('/api/admin/staff', {
     method: 'POST',

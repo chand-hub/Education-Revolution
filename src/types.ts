@@ -32,6 +32,7 @@ export type AdmissionStatus =
 export interface UserAccountProfile {
   uid: string;
   studentId?: string | null;
+  admissionNumber?: string | null;
   email: string;
   emailVerified: boolean;
   phoneNumber?: string;
@@ -56,6 +57,8 @@ export interface UserAccountProfile {
   registrationMethod?: string;
   admissionStatus?: AdmissionStatus;
   accountStatus: AccountStatus;
+  activationStatus?: 'pending_activation' | 'active' | 'suspended';
+  activatedAt?: string | null;
   enrollmentStatus: EnrollmentStatus;
   timezone: TimezoneCode | 'IST';
   authSource?: 'firebase' | 'eri_session';
@@ -81,6 +84,7 @@ export interface AccessGrantItem {
 export interface StudentRecord {
   id: string;
   uid?: string;
+  admissionNumber?: string | null;
   rollNo: string;
   name: string;
   classLevel: string;
@@ -91,6 +95,8 @@ export interface StudentRecord {
   enrollmentStatus?: EnrollmentStatus;
   admissionStatus?: AdmissionStatus;
   accountStatus?: AccountStatus;
+  activationStatus?: 'pending_activation' | 'active' | 'suspended';
+  activatedAt?: string | null;
   academicSession?: string;
   subject?: string;
   board?: string;
@@ -350,24 +356,20 @@ export interface IntegrationStatus {
   razorpayWebhookConfigured: boolean;
   whatsappConfigured: boolean;
   livekitConfigured: boolean;
-  smsOtpConfigured?: boolean;
-  smsProviderName?: string;
-  internationalSmsEnabled?: boolean;
+  emailOtpEnabled?: boolean;
+  emailOtpConfigured?: boolean;
   emailNotificationsConfigured?: boolean;
-  firebasePhoneClientEnabled?: boolean;
 }
 
 export interface AuthCapabilities {
-  firebasePhoneClientEnabled: boolean;
-  smsOtpConfigured: boolean;
-  smsProviderName: string;
-  internationalSmsEnabled: boolean;
-  allowedSmsCountries: string[];
+  emailOtpEnabled: boolean;
+  emailOtpConfigured: boolean;
+  emailOtpPurposeOnly?: boolean;
+  publicStudentSelfRegistrationDisabled?: boolean;
   emailVerificationEnabled: boolean;
   emailNotificationsConfigured: boolean;
   razorpayEnabled: boolean;
   livekitEnabled?: boolean;
-  otpAuthDisabled?: boolean;
   adminAssistedResetEnabled?: boolean;
 }
 
@@ -380,9 +382,7 @@ export interface IntegrationHealthServiceCheck {
     | 'whatsapp'
     | 'livekit'
     | 'razorpay'
-    | 'gemini'
-    | 'twilio'
-    | 'msg91';
+    | 'gemini';
   name: string;
   required: boolean;
   enabled: boolean;

@@ -11,10 +11,14 @@ import {
   BOOTSTRAP_ADMIN_EMAIL,
   computeLockoutDurationMs,
   generateCsrfToken,
+  generateNumericOtp,
   generateResetToken,
   getDefaultPermissionsForRole,
+  hashOtpCode,
   hashPassword,
   isEmailNotificationConfigured,
+  isEmailOtpConfigured,
+  maskEmailAddress,
   maskPhoneNumber,
   mintLiveKitToken,
   needsPasswordRehash,
@@ -23,11 +27,14 @@ import {
   PRIMARY_ADMIN_E164,
   runExpressIntegrationsHealthCheck,
   sendAdminAlertEmail,
+  sendOtpEmail,
+  sendPasswordChangedSecurityEmail,
   sendResendEmail,
   sha256Hex,
   signSessionToken,
   SlidingWindowRateLimiter,
   validatePasswordStrength,
+  verifyOtpHash,
   verifyPassword,
   verifySessionToken,
 } from './server/security';
@@ -159,9 +166,11 @@ function toSafeBranch(raw: string | undefined): ServerBranchId {
 }
 
 function sanitizeAccount(acc: AuthAccountRow) {
+  const activationStatus = acc.activation_status || (acc.password_hash ? 'active' : 'pending_activation');
   return {
     uid: acc.uid,
     studentId: acc.student_id,
+    admissionNumber: acc.admission_number || acc.student_id || '',
     displayName: acc.full_name,
     email: acc.email || '',
     phoneNumber: acc.phone_e164 || '',
@@ -183,6 +192,8 @@ function sanitizeAccount(acc: AuthAccountRow) {
     emailVerified: Boolean(acc.email_verified),
     admissionStatus: acc.admission_status,
     accountStatus: acc.account_status,
+    activationStatus,
+    activatedAt: acc.activated_at || null,
     mustChangePassword: Boolean(acc.must_change_password),
     enrollmentStatus:
       acc.admission_status === 'Admitted'
@@ -194,9 +205,16 @@ function sanitizeAccount(acc: AuthAccountRow) {
   };
 }
 
-function setSessionCookie(res: Response, req: Request, token: string, csrfToken = generateCsrfToken()): string {
+function setSessionCookie(
+  res: Response,
+  req: Request,
+  token: string,
+  csrfToken = generateCsrfToken(),
+  ttlSecondsOverride?: number
+): string {
   const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
-  const ttlSec = Math.max(1, Math.min(168, Number(process.env.SESSION_TTL_HOURS || 24))) * 3600;
+  const defaultTtl = Math.max(1, Math.min(168, Number(process.env.SESSION_TTL_HOURS || 24))) * 3600;
+  const ttlSec = ttlSecondsOverride ? Math.max(3600, Math.min(7 * 24 * 3600, ttlSecondsOverride)) : defaultTtl;
   const suffix = isHttps ? 'SameSite=None; Secure; Partitioned' : 'SameSite=Lax';
   res.setHeader('Set-Cookie', [
     `eri_session=${encodeURIComponent(token)}; Path=/; HttpOnly; Max-Age=${ttlSec}; ${suffix}`,
@@ -491,11 +509,9 @@ export function createServerApp(options?: { dbPath?: string }) {
           process.env.LIVEKIT_API_KEY?.trim() &&
           process.env.LIVEKIT_API_SECRET?.trim()
       ),
-      smsOtpConfigured: false,
-      smsProviderName: 'none',
-      internationalSmsEnabled: false,
+      emailOtpEnabled: true,
+      emailOtpConfigured: isEmailOtpConfigured(),
       emailNotificationsConfigured: isEmailNotificationConfigured(),
-      firebasePhoneClientEnabled: false,
     });
   });
 
@@ -587,12 +603,10 @@ export function createServerApp(options?: { dbPath?: string }) {
         process.env.RAZORPAY_KEY_SECRET?.trim()
     );
     res.json({
-      firebasePhoneClientEnabled: false,
-      smsOtpConfigured: false,
-      smsProviderName: 'none',
-      internationalSmsEnabled: false,
-      allowedSmsCountries: [],
-      otpAuthDisabled: true,
+      emailOtpEnabled: true,
+      emailOtpConfigured: isEmailOtpConfigured(),
+      emailOtpPurposeOnly: ['activation', 'password_recovery'],
+      publicStudentSelfRegistrationDisabled: true,
       adminAssistedResetEnabled: true,
       emailVerificationEnabled: true,
       emailNotificationsConfigured: isEmailNotificationConfigured(),
@@ -702,10 +716,11 @@ export function createServerApp(options?: { dbPath?: string }) {
           `INSERT INTO auth_accounts (
             uid, student_id, full_name, phone_e164, country_code, email, password_hash,
             role, permissions_json, branch_id, branch_scope, curriculum, registration_method,
-            phone_verified, email_verified, admission_status, account_status, token_version, password_updated_at, created_at, updated_at
-          ) VALUES (?, NULL, ?, ?, '+91', ?, ?, 'admin', '["*"]', 'sobhan', 'all', 'cbse', 'admin_bootstrap', 1, 1, 'Admitted', 'active', 1, ?, ?, ?)`
+            phone_verified, email_verified, admission_status, account_status, activation_status, activated_at,
+            token_version, password_updated_at, created_at, updated_at
+          ) VALUES (?, NULL, ?, ?, '+91', ?, ?, 'admin', '["*"]', 'sobhan', 'all', 'cbse', 'admin_bootstrap', 1, 1, 'Admitted', 'active', 'active', ?, 1, ?, ?, ?)`
         )
-        .run(uid, cleanName, PRIMARY_ADMIN_E164, BOOTSTRAP_ADMIN_EMAIL, hash, now, now, now);
+        .run(uid, cleanName, PRIMARY_ADMIN_E164, BOOTSTRAP_ADMIN_EMAIL, hash, now, now, now, now);
 
       store.writeAuditLog({
         actorUid: uid,
@@ -736,20 +751,148 @@ export function createServerApp(options?: { dbPath?: string }) {
     }
   });
 
-  app.post('/api/auth/admin/login', async (req, res) => {
+  // Unified Mobile + Password Login (No OTP on normal sign-in)
+  app.post('/api/auth/login', async (req, res) => {
     if (!ensureHttpsForPasswordAuth(req, res)) return;
-    if (!checkRateLimit(req, res, 'admin_login', 10, 15 * 60 * 1000)) return;
+    if (!checkRateLimit(req, res, 'unified_login', 20, 15 * 60 * 1000)) return;
     try {
-      const { phoneNumber, identifier, email, countryCode = '+91', password } = req.body as {
+      const { phoneNumber, identifier, email, countryCode = '+91', password, roleHint, rememberMe } = req.body as {
         phoneNumber?: string;
         identifier?: string;
         email?: string;
         countryCode?: string;
         password?: string;
+        roleHint?: ServerRole;
+        rememberMe?: boolean;
+      };
+      const rawId = String(phoneNumber || identifier || email || '').trim();
+      if (!rawId || !password) {
+        return res.status(400).json({ error: 'Registered mobile number and password are required.' });
+      }
+
+      let account: AuthAccountRow | null = null;
+      if (rawId.includes('@')) {
+        account = store.getAccountByEmail(rawId.toLowerCase());
+      } else {
+        try {
+          const normalized = normalizePhoneNumber(countryCode, rawId);
+          account = store.getAccountByPhone(normalized.e164);
+        } catch {
+          return res.status(401).json({ error: 'Invalid credentials.' });
+        }
+      }
+
+      if (account && account.locked_until && account.locked_until > Date.now()) {
+        const retryAfterSec = Math.max(1, Math.ceil((account.locked_until - Date.now()) / 1000));
+        res.setHeader('Retry-After', String(retryAfterSec));
+        return res.status(429).json({
+          error: `Account temporarily locked due to multiple failed attempts. Try again in ${retryAfterSec} seconds.`,
+          retryAfterSec,
+        });
+      }
+
+      if (!account) {
+        return res.status(401).json({ error: 'Invalid credentials.' });
+      }
+      if (roleHint) {
+        const roleOk =
+          roleHint === 'admin'
+            ? account.role === 'admin' || account.role === 'branch_manager'
+            : roleHint === 'student'
+            ? account.role === 'student' || account.role === 'international_student'
+            : account.role === roleHint;
+        if (!roleOk) {
+          return res.status(401).json({ error: 'Invalid credentials.' });
+        }
+      }
+      if (account.activation_status === 'pending_activation' || !account.password_hash) {
+        return res.status(403).json({
+          error:
+            'Your account is pre-registered and pending first-time activation. Verify your registered Gmail OTP to create your personal password.',
+          code: 'ACCOUNT_PENDING_ACTIVATION',
+          activationRequired: true,
+        });
+      }
+
+      const valid = await verifyPassword(password, account.password_hash);
+      if (!valid) {
+        const nextAttempts = (account.failed_login_attempts || 0) + 1;
+        const lockMs = computeLockoutDurationMs(nextAttempts);
+        store.recordFailedLogin(account.uid, nextAttempts, lockMs > 0 ? Date.now() + lockMs : null);
+        store.writeAuditLog({
+          actorUid: account.uid,
+          actorRole: account.role,
+          action: 'LOGIN_FAILED',
+          targetPath: `users/${account.uid}`,
+          branchId: account.branch_id,
+          details: `Invalid password attempt (${nextAttempts}).`,
+        });
+        return res.status(401).json({ error: 'Invalid credentials.' });
+      }
+
+      if (account.account_status === 'suspended' || account.admission_status === 'Inactive') {
+        return res.status(403).json({ error: 'This account is suspended or inactive. Contact institute administration.' });
+      }
+      if (account.admission_status === 'Rejected') {
+        return res.status(403).json({ error: 'Your admission application was marked Rejected. Contact the institute office.' });
+      }
+
+      store.clearFailedLogins(account.uid);
+      if (needsPasswordRehash(account.password_hash)) {
+        const upgraded = await hashPassword(password);
+        store.upgradePasswordHash(account.uid, upgraded);
+      }
+
+      const freshAccount = store.getAccountByUid(account.uid)!;
+      const effectiveScope: ServerBranchScope =
+        freshAccount.role === 'admin'
+          ? freshAccount.branch_scope
+          : freshAccount.role === 'branch_manager'
+          ? freshAccount.branch_id
+          : freshAccount.role === 'teacher'
+          ? freshAccount.branch_scope
+          : 'none';
+      const ttlSeconds = rememberMe ? 7 * 24 * 3600 : undefined;
+      const token = signSessionToken(
+        {
+          uid: freshAccount.uid,
+          role: freshAccount.role,
+          branchId: freshAccount.branch_id,
+          branchScope: effectiveScope,
+          tokenVersion: freshAccount.token_version,
+        },
+        ttlSeconds
+      );
+      const csrfToken = setSessionCookie(res, req, token, undefined, ttlSeconds);
+      store.writeAuditLog({
+        actorUid: freshAccount.uid,
+        actorRole: freshAccount.role,
+        action: 'LOGIN_PASSWORD_SUCCESS',
+        targetPath: `users/${freshAccount.uid}`,
+        branchId: effectiveScope === 'none' ? freshAccount.branch_id : effectiveScope,
+      });
+
+      return res.json({ token, csrfToken, user: sanitizeAccount(freshAccount) });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to sign in.' });
+    }
+  });
+
+  app.post('/api/auth/admin/login', async (req, res) => {
+    if (!ensureHttpsForPasswordAuth(req, res)) return;
+    if (!checkRateLimit(req, res, 'admin_login', 10, 15 * 60 * 1000)) return;
+    try {
+      const { phoneNumber, identifier, email, countryCode = '+91', password, rememberMe } = req.body as {
+        phoneNumber?: string;
+        identifier?: string;
+        email?: string;
+        countryCode?: string;
+        password?: string;
+        rememberMe?: boolean;
       };
       const rawId = String(identifier || email || phoneNumber || '').trim();
       if (!rawId || !password) {
-        return res.status(400).json({ error: 'Mobile number or email and password are required.' });
+        return res.status(400).json({ error: 'Registered mobile number or email and password are required.' });
       }
       let account: AuthAccountRow | null = null;
       if (rawId.includes('@')) {
@@ -768,8 +911,16 @@ export function createServerApp(options?: { dbPath?: string }) {
         });
       }
 
-      if (!account || (account.role !== 'admin' && account.role !== 'branch_manager') || !account.password_hash) {
+      if (!account || (account.role !== 'admin' && account.role !== 'branch_manager')) {
         return res.status(401).json({ error: 'Invalid credentials.' });
+      }
+      if (account.activation_status === 'pending_activation' || !account.password_hash) {
+        return res.status(403).json({
+          error:
+            'Administrator/Manager account activation is pending. Complete First-Time Account Activation using your registered Gmail OTP.',
+          code: 'ACCOUNT_PENDING_ACTIVATION',
+          activationRequired: true,
+        });
       }
       const valid = await verifyPassword(password, account.password_hash);
       if (!valid) {
@@ -799,14 +950,18 @@ export function createServerApp(options?: { dbPath?: string }) {
       const freshAccount = store.getAccountByUid(account.uid)!;
       const effectiveScope: ServerBranchScope =
         freshAccount.role === 'admin' ? freshAccount.branch_scope : freshAccount.branch_id;
-      const token = signSessionToken({
-        uid: freshAccount.uid,
-        role: freshAccount.role,
-        branchId: freshAccount.branch_id,
-        branchScope: effectiveScope,
-        tokenVersion: freshAccount.token_version,
-      });
-      const csrfToken = setSessionCookie(res, req, token);
+      const ttlSeconds = rememberMe ? 7 * 24 * 3600 : undefined;
+      const token = signSessionToken(
+        {
+          uid: freshAccount.uid,
+          role: freshAccount.role,
+          branchId: freshAccount.branch_id,
+          branchScope: effectiveScope,
+          tokenVersion: freshAccount.token_version,
+        },
+        ttlSeconds
+      );
+      const csrfToken = setSessionCookie(res, req, token, undefined, ttlSeconds);
       store.writeAuditLog({
         actorUid: freshAccount.uid,
         actorRole: freshAccount.role,
@@ -821,12 +976,12 @@ export function createServerApp(options?: { dbPath?: string }) {
     }
   });
 
-  // Legacy OTP authentication & OTP-based recovery routes are permanently disabled (410 Gone)
+  // Legacy SMS OTP endpoints are permanently disabled (410 Gone)
   const handleOtpDisabled = (_req: Request, res: Response) =>
     res.status(410).json({
       error:
-        'OTP authentication and SMS/email OTP recovery are permanently disabled by institute security policy. Use password sign-in or Admin-Assisted Password Recovery (/api/auth/password-reset/request).',
-      otpAuthDisabled: true,
+        'SMS OTP is permanently disabled. Use Mobile + Password to sign in, First-Time Account Activation (/api/auth/activate/request-otp), or Email OTP Password Recovery (/api/auth/forgot-password/request-otp).',
+      smsOtpDisabled: true,
     });
 
   app.post('/api/auth/admin/forgot-password', handleOtpDisabled);
@@ -837,23 +992,24 @@ export function createServerApp(options?: { dbPath?: string }) {
   app.post('/api/auth/student/reset-password', handleOtpDisabled);
 
   // =========================================================================
-  // TEACHER LOGIN (EMAIL OR MOBILE + SELF-CHOSEN ARGON2ID PASSWORD)
+  // TEACHER LOGIN (REGISTERED MOBILE OR EMAIL + SELF-CHOSEN ARGON2ID PASSWORD)
   // =========================================================================
 
   app.post('/api/auth/teacher/login', async (req, res) => {
     if (!ensureHttpsForPasswordAuth(req, res)) return;
     if (!checkRateLimit(req, res, 'teacher_login', 15, 15 * 60 * 1000)) return;
     try {
-      const { identifier, email, phoneNumber, countryCode = '+91', password } = req.body as {
+      const { identifier, email, phoneNumber, countryCode = '+91', password, rememberMe } = req.body as {
         identifier?: string;
         email?: string;
         phoneNumber?: string;
         countryCode?: string;
         password?: string;
+        rememberMe?: boolean;
       };
-      const rawId = String(identifier || email || phoneNumber || '').trim();
+      const rawId = String(phoneNumber || identifier || email || '').trim();
       if (!rawId || !password) {
-        return res.status(400).json({ error: 'Faculty email or mobile number and password are required.' });
+        return res.status(400).json({ error: 'Registered mobile number and password are required.' });
       }
 
       let account: AuthAccountRow | null = null;
@@ -880,9 +1036,12 @@ export function createServerApp(options?: { dbPath?: string }) {
       if (!account || account.role !== 'teacher') {
         return res.status(401).json({ error: 'Invalid faculty credentials.' });
       }
-      if (!account.password_hash) {
+      if (account.activation_status === 'pending_activation' || !account.password_hash) {
         return res.status(403).json({
-          error: 'Password setup pending. Open the one-time onboarding link provided by your administrator to set your password.',
+          error:
+            'Your faculty account is pending first-time activation. Verify the 6-digit Gmail OTP sent to your registered email to create your password.',
+          code: 'ACCOUNT_PENDING_ACTIVATION',
+          activationRequired: true,
         });
       }
 
@@ -913,14 +1072,18 @@ export function createServerApp(options?: { dbPath?: string }) {
       }
 
       const freshAccount = store.getAccountByUid(account.uid)!;
-      const token = signSessionToken({
-        uid: freshAccount.uid,
-        role: 'teacher',
-        branchId: freshAccount.branch_id,
-        branchScope: freshAccount.branch_scope,
-        tokenVersion: freshAccount.token_version,
-      });
-      const csrfToken = setSessionCookie(res, req, token);
+      const ttlSeconds = rememberMe ? 7 * 24 * 3600 : undefined;
+      const token = signSessionToken(
+        {
+          uid: freshAccount.uid,
+          role: 'teacher',
+          branchId: freshAccount.branch_id,
+          branchScope: freshAccount.branch_scope,
+          tokenVersion: freshAccount.token_version,
+        },
+        ttlSeconds
+      );
+      const csrfToken = setSessionCookie(res, req, token, undefined, ttlSeconds);
       store.writeAuditLog({
         actorUid: freshAccount.uid,
         actorRole: 'teacher',
@@ -936,222 +1099,27 @@ export function createServerApp(options?: { dbPath?: string }) {
   });
 
   // =========================================================================
-  // MODULE 2: DIRECT INDIAN STUDENT REGISTRATION & LOGIN (NO OTP)
+  // MODULE 2: STUDENT PORTAL LOGIN & FIRST-TIME GMAIL OTP ACTIVATION
+  // (Public self-registration is disabled; Admin pre-registers students)
   // =========================================================================
 
-  app.post('/api/auth/student/register', async (req, res) => {
-    if (!ensureHttpsForPasswordAuth(req, res)) return;
-    if (!checkRateLimit(req, res, 'student_register', 8, 15 * 60 * 1000)) return;
-    try {
-      const {
-        fullName,
-        phoneNumber,
-        countryCode = '+91',
-        email,
-        guardianName,
-        classId,
-        subject,
-        branchId,
-        academicSession = '2026-27',
-        password,
-        confirmPassword,
-      } = req.body as {
-        fullName?: string;
-        phoneNumber?: string;
-        countryCode?: string;
-        email?: string;
-        guardianName?: string;
-        classId?: string;
-        subject?: string;
-        branchId?: string;
-        academicSession?: string;
-        password?: string;
-        confirmPassword?: string;
-      };
-
-      if (!fullName?.trim() || !guardianName?.trim() || !classId?.trim() || !subject?.trim()) {
-        return res.status(400).json({
-          error: 'Full name, guardian name, class, and subject/course are required.',
-        });
-      }
-      const normalized = normalizePhoneNumber(countryCode, String(phoneNumber || ''));
-      if (!password || password !== confirmPassword) {
-        return res.status(400).json({ error: 'Password and Confirm Password must match.' });
-      }
-      const strength = validatePasswordStrength(password);
-      if (!strength.valid) {
-        return res.status(400).json({ error: strength.message });
-      }
-
-      if (store.getAccountByPhone(normalized.e164)) {
-        return res.status(409).json({
-          error: 'An account with this mobile number is already registered. Please sign in instead.',
-        });
-      }
-      if (email?.trim() && store.getAccountByEmail(email.trim())) {
-        return res.status(409).json({ error: 'This email address is already linked to an existing account.' });
-      }
-
-      const hash = await hashPassword(password);
-      const uid = store.generateId('stu_u');
-      const studentId = store.generateStudentId();
-      const applicationId = store.generateId('app');
-      const assignedBranch = toSafeBranch(branchId);
-      const now = store.nowIso();
-      const cleanName = fullName.trim().slice(0, 120);
-      const cleanEmail = email?.trim() ? email.trim().toLowerCase().slice(0, 160) : null;
-      const cleanClass = classId.trim().slice(0, 40);
-      const cleanSubject = subject.trim().slice(0, 100);
-      const cleanSession = String(academicSession || '2026-27').slice(0, 32);
-      const permsJson = JSON.stringify(getDefaultPermissionsForRole('student'));
-
-      store.db.exec('BEGIN');
-      try {
-        store.db
-          .prepare(
-            `INSERT INTO auth_accounts (
-              uid, student_id, full_name, phone_e164, country_code, email, password_hash,
-              role, permissions_json, branch_id, branch_scope, curriculum, class_id, subject, batch_id,
-              academic_session, guardian_name, country, registration_method,
-              phone_verified, email_verified, admission_status, account_status, token_version, password_updated_at, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'student', ?, ?, 'none', 'cbse', ?, ?, 'Pending Batch', ?, ?, 'India', 'direct_password', 0, 0, 'Pending Approval', 'active', 1, ?, ?, ?)`
-          )
-          .run(
-            uid,
-            studentId,
-            cleanName,
-            normalized.e164,
-            normalized.countryCode,
-            cleanEmail,
-            hash,
-            permsJson,
-            assignedBranch,
-            cleanClass,
-            cleanSubject,
-            cleanSession,
-            guardianName.trim().slice(0, 120),
-            now,
-            now,
-            now
-          );
-
-        store.db
-          .prepare(
-            `INSERT INTO admission_applications (
-              application_id, student_id, uid, full_name, phone_e164, country_code, email,
-              guardian_name, class_id, subject, branch_id, batch_id, academic_session,
-              learning_mode, registration_method, phone_verified, email_verified, admission_status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending Batch', ?, 'Offline / Hybrid', 'direct_password', 0, 0, 'Pending Approval', ?, ?)`
-          )
-          .run(
-            applicationId,
-            studentId,
-            uid,
-            cleanName,
-            normalized.e164,
-            normalized.countryCode,
-            cleanEmail,
-            guardianName.trim().slice(0, 120),
-            cleanClass,
-            cleanSubject,
-            assignedBranch,
-            cleanSession,
-            now,
-            now
-          );
-
-        store.db
-          .prepare(
-            `INSERT INTO students (
-              student_id, uid, roll_no, full_name, phone_e164, country_code, email, guardian_name,
-              class_id, subject, branch_id, batch_id, academic_session, curriculum,
-              registration_method, phone_verified, email_verified, admission_status, account_status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending Batch', ?, 'cbse', 'direct_password', 0, 0, 'Pending Approval', 'active', ?, ?)`
-          )
-          .run(
-            studentId,
-            uid,
-            studentId,
-            cleanName,
-            normalized.e164,
-            normalized.countryCode,
-            cleanEmail,
-            guardianName.trim().slice(0, 120),
-            cleanClass,
-            cleanSubject,
-            assignedBranch,
-            cleanSession,
-            now,
-            now
-          );
-        store.db.exec('COMMIT');
-      } catch (txErr) {
-        store.db.exec('ROLLBACK');
-        throw txErr;
-      }
-
-      const emailStatus = await sendAdminAlertEmail({
-        subject: `[ERI] New Indian Student Registration: ${cleanName} (${assignedBranch})`,
-        text: `Student: ${cleanName}\nMobile: ${normalized.e164}\nClass: ${cleanClass} (${cleanSubject})\nBranch: ${assignedBranch}\nStatus: Pending Approval`,
-      });
-
-      store.createNotificationIdempotent({
-        idempotencyKey: `reg_indian_${normalized.e164}`,
-        type: 'indian_registration',
-        studentName: cleanName,
-        phoneNumber: normalized.e164,
-        countryCode: normalized.countryCode,
-        email: cleanEmail,
-        registrationType: 'Indian Student Password Registration',
-        selectedCourse: `${cleanClass} • ${cleanSubject}`,
-        branchId: assignedBranch,
-        verificationStatus: 'Pending Admin Review',
-        admissionStatus: 'Pending Approval',
-        applicationId,
-        studentId,
-        emailAlertStatus: emailStatus,
-      });
-
-      store.writeAuditLog({
-        actorUid: uid,
-        actorRole: 'student',
-        action: 'INDIAN_STUDENT_REGISTERED',
-        targetPath: `students/${studentId}`,
-        branchId: assignedBranch,
-        details: `Direct password registration completed (${cleanClass}).`,
-      });
-
-      const token = signSessionToken({
-        uid,
-        role: 'student',
-        branchId: assignedBranch,
-        branchScope: 'none',
-        tokenVersion: 1,
-      });
-      const csrfToken = setSessionCookie(res, req, token);
-
-      const account = store.getAccountByUid(uid)!;
-      return res.status(201).json({
-        token,
-        csrfToken,
-        studentId,
-        applicationId,
-        user: sanitizeAccount(account),
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Student registration failed.';
-      return res.status(msg.includes('already') ? 409 : 400).json({ error: msg });
-    }
+  app.post('/api/auth/student/register', (_req, res) => {
+    return res.status(403).json({
+      error:
+        'Public student self-registration is disabled. New students should submit an Admission Enquiry, and pre-registered students must use First-Time Account Activation with Gmail OTP.',
+      code: 'SELF_REGISTRATION_DISABLED',
+    });
   });
 
   app.post('/api/auth/student/login', async (req, res) => {
     if (!ensureHttpsForPasswordAuth(req, res)) return;
     if (!checkRateLimit(req, res, 'student_login', 15, 15 * 60 * 1000)) return;
     try {
-      const { phoneNumber, countryCode = '+91', password } = req.body as {
+      const { phoneNumber, countryCode = '+91', password, rememberMe } = req.body as {
         phoneNumber?: string;
         countryCode?: string;
         password?: string;
+        rememberMe?: boolean;
       };
       if (!phoneNumber || !password) {
         return res.status(400).json({ error: 'Registered mobile number and password are required.' });
@@ -1168,8 +1136,16 @@ export function createServerApp(options?: { dbPath?: string }) {
         });
       }
 
-      if (!account || (account.role !== 'student' && account.role !== 'international_student') || !account.password_hash) {
+      if (!account || (account.role !== 'student' && account.role !== 'international_student')) {
         return res.status(401).json({ error: 'Invalid credentials.' });
+      }
+      if (account.activation_status === 'pending_activation' || !account.password_hash) {
+        return res.status(403).json({
+          error:
+            'Your account is pending first-time activation. Please verify your Gmail OTP via First-Time Account Activation to create your personal password.',
+          code: 'ACCOUNT_PENDING_ACTIVATION',
+          activationRequired: true,
+        });
       }
 
       const valid = await verifyPassword(password, account.password_hash);
@@ -1206,14 +1182,18 @@ export function createServerApp(options?: { dbPath?: string }) {
       }
 
       const freshAccount = store.getAccountByUid(account.uid)!;
-      const token = signSessionToken({
-        uid: freshAccount.uid,
-        role: freshAccount.role,
-        branchId: freshAccount.branch_id,
-        branchScope: 'none',
-        tokenVersion: freshAccount.token_version,
-      });
-      const csrfToken = setSessionCookie(res, req, token);
+      const ttlSeconds = rememberMe ? 7 * 24 * 3600 : undefined;
+      const token = signSessionToken(
+        {
+          uid: freshAccount.uid,
+          role: freshAccount.role,
+          branchId: freshAccount.branch_id,
+          branchScope: 'none',
+          tokenVersion: freshAccount.token_version,
+        },
+        ttlSeconds
+      );
+      const csrfToken = setSessionCookie(res, req, token, undefined, ttlSeconds);
 
       store.writeAuditLog({
         actorUid: freshAccount.uid,
@@ -1226,6 +1206,562 @@ export function createServerApp(options?: { dbPath?: string }) {
       return res.json({ token, csrfToken, user: sanitizeAccount(freshAccount) });
     } catch (err) {
       return res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to sign in.' });
+    }
+  });
+
+  // =========================================================================
+  // FIRST-TIME ACCOUNT ACTIVATION & FORGOT PASSWORD VIA RESEND GMAIL OTP ONLY
+  // =========================================================================
+
+  app.post('/api/auth/activate/request-otp', async (req, res) => {
+    if (!checkRateLimit(req, res, 'activate_request_otp', 8, 15 * 60 * 1000)) return;
+    try {
+      const { phoneNumber, countryCode = '+91', email } = req.body as {
+        phoneNumber?: string;
+        countryCode?: string;
+        email?: string;
+      };
+      if (!phoneNumber?.trim()) {
+        return res.status(400).json({ error: 'Registered mobile number is required.' });
+      }
+      if (!isEmailOtpConfigured()) {
+        return res.status(503).json({
+          error: 'Email OTP service (Resend) is not configured on this server. Contact the institute administrator.',
+        });
+      }
+
+      const normalized = normalizePhoneNumber(countryCode, phoneNumber);
+      const account = store.getAccountByPhone(normalized.e164);
+      const otpPurpose =
+        account && (account.role === 'teacher' || account.role === 'branch_manager')
+          ? 'teacher_activate'
+          : 'student_activate';
+
+      if (account) {
+        const cooldown = store.getLatestOtpCooldownRemaining(normalized.e164, otpPurpose);
+        if (cooldown > 0) {
+          res.setHeader('Retry-After', String(cooldown));
+          return res.status(429).json({
+            error: `Please wait ${cooldown} seconds before requesting another OTP code.`,
+            retryAfterSec: cooldown,
+          });
+        }
+      }
+
+      const challengeId = store.generateId('otp');
+      let maskedEmail = '';
+
+      const emailMatches =
+        !email?.trim() || (account?.email && account.email.toLowerCase() === email.trim().toLowerCase());
+
+      if (
+        account &&
+        account.email &&
+        emailMatches &&
+        account.activation_status === 'pending_activation' &&
+        !account.password_hash &&
+        account.account_status !== 'suspended' &&
+        account.admission_status !== 'Inactive' &&
+        account.admission_status !== 'Rejected'
+      ) {
+        const otpCode = generateNumericOtp();
+        const codeHash = hashOtpCode(challengeId, otpCode);
+        const nowMs = Date.now();
+        const ipHash = sha256Hex(req.ip || req.socket.remoteAddress || 'unknown').slice(0, 24);
+
+        store.invalidateAndInsertEmailOtp({
+          challenge_id: challengeId,
+          phone_e164: normalized.e164,
+          target_uid: account.uid,
+          email: account.email,
+          ip_hash: ipHash,
+          purpose: otpPurpose,
+          code_hash: codeHash,
+          provider: 'resend',
+          attempts: 0,
+          max_attempts: 5,
+          verified: 0,
+          verification_token: null,
+          used: 0,
+          resend_available_at: nowMs + 60 * 1000,
+          expires_at: nowMs + 5 * 60 * 1000,
+          created_at: nowMs,
+        });
+
+        const delivery = await sendOtpEmail({
+          toEmail: account.email,
+          recipientName: account.full_name,
+          otpCode,
+          purpose: 'activation',
+          roleLabel:
+            account.role === 'teacher'
+              ? 'Teacher'
+              : account.role === 'branch_manager'
+              ? 'Branch Manager'
+              : 'Student',
+        });
+        if (delivery.status !== 'sent') {
+          return res.status(502).json({
+            error: delivery.error || 'Unable to send activation OTP email via Resend. Please try again shortly.',
+          });
+        }
+
+        maskedEmail = maskEmailAddress(account.email);
+        store.writeAuditLog({
+          actorUid: account.uid,
+          actorRole: account.role,
+          action: 'ACTIVATION_OTP_SENT',
+          targetPath: `users/${account.uid}`,
+          branchId: account.branch_id,
+          details: `Sent Resend Email OTP to ${maskedEmail} for first-time account activation.`,
+        });
+      }
+
+      return res.json({
+        sent: true,
+        challengeId,
+        maskedEmail: maskedEmail || undefined,
+        expiresInSeconds: 300,
+        cooldownSeconds: 60,
+        message:
+          'If this mobile number matches a pre-registered account pending activation, a 6-digit OTP has been sent to its registered email address.',
+      });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to send activation OTP.' });
+    }
+  });
+
+  app.post('/api/auth/activate/verify-otp', async (req, res) => {
+    if (!checkRateLimit(req, res, 'activate_verify_otp', 12, 15 * 60 * 1000)) return;
+    try {
+      const { challengeId, phoneNumber, countryCode = '+91', otpCode } = req.body as {
+        challengeId?: string;
+        phoneNumber?: string;
+        countryCode?: string;
+        otpCode?: string;
+      };
+      if (!challengeId?.trim() || !phoneNumber?.trim() || !otpCode?.trim()) {
+        return res.status(400).json({ error: 'Challenge ID, mobile number, and 6-digit OTP code are required.' });
+      }
+      if (!/^\d{6}$/.test(otpCode.trim())) {
+        return res.status(400).json({ error: 'Enter a valid 6-digit verification code.' });
+      }
+      const normalized = normalizePhoneNumber(countryCode, phoneNumber);
+      const verificationToken = generateResetToken();
+
+      const result = store.verifyEmailOtpChallenge({
+        challengeId: challengeId.trim(),
+        phoneE164: normalized.e164,
+        allowedPurposes: ['student_activate', 'teacher_activate'],
+        verifyOtpFn: (id, storedHash) => verifyOtpHash(id, otpCode.trim(), storedHash),
+        verificationToken,
+      });
+      if (!result.ok) {
+        return res.status(result.status).json({ error: result.error });
+      }
+
+      const targetAcc = result.challenge.target_uid ? store.getAccountByUid(result.challenge.target_uid) : null;
+      return res.json({
+        verified: true,
+        verificationToken,
+        displayName: targetAcc?.full_name || undefined,
+        role: targetAcc?.role || undefined,
+      });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to verify activation OTP.' });
+    }
+  });
+
+  app.post('/api/auth/activate/complete', async (req, res) => {
+    if (!ensureHttpsForPasswordAuth(req, res)) return;
+    if (!checkRateLimit(req, res, 'activate_complete', 10, 15 * 60 * 1000)) return;
+    try {
+      const { verificationToken, phoneNumber, countryCode = '+91', password, confirmPassword, rememberMe } =
+        req.body as {
+          verificationToken?: string;
+          phoneNumber?: string;
+          countryCode?: string;
+          password?: string;
+          confirmPassword?: string;
+          rememberMe?: boolean;
+        };
+
+      if (!verificationToken?.trim() || !phoneNumber?.trim() || !password) {
+        return res.status(400).json({ error: 'Verification token, mobile number, and new password are required.' });
+      }
+      if (confirmPassword !== undefined && password !== confirmPassword) {
+        return res.status(400).json({ error: 'Password and Confirm Password must match.' });
+      }
+      const strength = validatePasswordStrength(password);
+      if (!strength.valid) {
+        return res.status(400).json({ error: strength.message });
+      }
+
+      const normalized = normalizePhoneNumber(countryCode, phoneNumber);
+      const consumed = store.consumeVerificationToken(verificationToken.trim(), normalized.e164, [
+        'student_activate',
+        'teacher_activate',
+      ]);
+      if (!consumed) {
+        return res.status(400).json({ error: 'Activation token is invalid, expired, or has already been used.' });
+      }
+
+      const account =
+        (consumed.target_uid ? store.getAccountByUid(consumed.target_uid) : null) ||
+        store.getAccountByPhone(normalized.e164);
+      if (
+        !account ||
+        account.activation_status !== 'pending_activation' ||
+        account.password_hash ||
+        account.account_status === 'suspended' ||
+        account.admission_status === 'Inactive' ||
+        account.admission_status === 'Rejected'
+      ) {
+        return res.status(403).json({ error: 'This account is not eligible for first-time activation.' });
+      }
+
+      const hash = await hashPassword(password);
+      const now = store.nowIso();
+      const nextVersion = account.token_version + 1;
+
+      store.db.exec('BEGIN');
+      try {
+        store.db
+          .prepare(
+            `UPDATE auth_accounts
+             SET password_hash = ?, activation_status = 'active', activated_at = ?,
+                 phone_verified = 1, email_verified = 1, must_change_password = 0,
+                 failed_login_attempts = 0, last_failed_login_at = NULL, locked_until = NULL,
+                 password_updated_at = ?, token_version = ?, updated_at = ?
+             WHERE uid = ?`
+          )
+          .run(hash, now, now, nextVersion, now, account.uid);
+
+        if (account.student_id) {
+          store.db
+            .prepare(
+              `UPDATE students
+               SET activation_status = 'active', activated_at = ?, phone_verified = 1, email_verified = 1, updated_at = ?
+               WHERE student_id = ?`
+            )
+            .run(now, now, account.student_id);
+        }
+        store.db.exec('COMMIT');
+      } catch (txErr) {
+        store.db.exec('ROLLBACK');
+        throw txErr;
+      }
+
+      if (account.email) {
+        void sendPasswordChangedSecurityEmail({
+          toEmail: account.email,
+          recipientName: account.full_name,
+          purpose: 'activation',
+        });
+      }
+
+      store.writeAuditLog({
+        actorUid: account.uid,
+        actorRole: account.role,
+        action: 'ACCOUNT_ACTIVATED',
+        targetPath: `users/${account.uid}`,
+        branchId: account.branch_id,
+        details: 'First-time account activation completed via Resend Email OTP; Argon2id password set by user.',
+      });
+
+      const freshAccount = store.getAccountByUid(account.uid)!;
+      const effectiveScope: ServerBranchScope =
+        freshAccount.role === 'admin'
+          ? freshAccount.branch_scope
+          : freshAccount.role === 'branch_manager'
+          ? freshAccount.branch_id
+          : freshAccount.role === 'teacher'
+          ? freshAccount.branch_scope
+          : 'none';
+      const ttlSeconds = rememberMe ? 7 * 24 * 3600 : undefined;
+      const token = signSessionToken(
+        {
+          uid: freshAccount.uid,
+          role: freshAccount.role,
+          branchId: freshAccount.branch_id,
+          branchScope: effectiveScope,
+          tokenVersion: freshAccount.token_version,
+        },
+        ttlSeconds
+      );
+      const csrfToken = setSessionCookie(res, req, token, undefined, ttlSeconds);
+
+      return res.json({
+        activated: true,
+        token,
+        csrfToken,
+        user: sanitizeAccount(freshAccount),
+      });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Account activation failed.' });
+    }
+  });
+
+  app.post('/api/auth/forgot-password/request-otp', async (req, res) => {
+    if (!checkRateLimit(req, res, 'forgot_pwd_request_otp', 8, 15 * 60 * 1000)) return;
+    try {
+      const { phoneNumber, countryCode = '+91', email, identifier } = req.body as {
+        phoneNumber?: string;
+        countryCode?: string;
+        email?: string;
+        identifier?: string;
+      };
+      const rawId = String(phoneNumber || identifier || email || '').trim();
+      if (!rawId) {
+        return res.status(400).json({ error: 'Enter your registered mobile number or email address.' });
+      }
+      if (!isEmailOtpConfigured()) {
+        return res.status(503).json({
+          error: 'Email OTP delivery (Resend) is not configured on this server. Contact your branch administrator.',
+        });
+      }
+
+      let account: AuthAccountRow | null = null;
+      if (rawId.includes('@')) {
+        account = store.getAccountByEmail(rawId.toLowerCase());
+      } else {
+        const normalized = normalizePhoneNumber(countryCode, rawId);
+        account = store.getAccountByPhone(normalized.e164);
+      }
+
+      const challengeKey = account?.phone_e164 || (rawId.includes('@') ? rawId.toLowerCase() : rawId);
+      if (account) {
+        const cooldown = store.getLatestOtpCooldownRemaining(challengeKey, 'forgot_password');
+        if (cooldown > 0) {
+          res.setHeader('Retry-After', String(cooldown));
+          return res.status(429).json({
+            error: `Please wait ${cooldown} seconds before requesting another recovery OTP.`,
+            retryAfterSec: cooldown,
+          });
+        }
+      }
+
+      const challengeId = store.generateId('otp_pwd');
+      let maskedEmail = '';
+
+      if (
+        account &&
+        account.email &&
+        account.activation_status !== 'pending_activation' &&
+        account.password_hash &&
+        account.account_status === 'active' &&
+        account.admission_status !== 'Inactive' &&
+        account.admission_status !== 'Rejected'
+      ) {
+        const otpCode = generateNumericOtp();
+        const codeHash = hashOtpCode(challengeId, otpCode);
+        const nowMs = Date.now();
+        const ipHash = sha256Hex(req.ip || req.socket.remoteAddress || 'unknown').slice(0, 24);
+
+        store.invalidateAndInsertEmailOtp({
+          challenge_id: challengeId,
+          phone_e164: challengeKey,
+          target_uid: account.uid,
+          email: account.email,
+          ip_hash: ipHash,
+          purpose: 'forgot_password',
+          code_hash: codeHash,
+          provider: 'resend',
+          attempts: 0,
+          max_attempts: 5,
+          verified: 0,
+          verification_token: null,
+          used: 0,
+          resend_available_at: nowMs + 60 * 1000,
+          expires_at: nowMs + 5 * 60 * 1000,
+          created_at: nowMs,
+        });
+
+        const delivery = await sendOtpEmail({
+          toEmail: account.email,
+          recipientName: account.full_name,
+          otpCode,
+          purpose: 'password_recovery',
+          roleLabel:
+            account.role === 'admin'
+              ? 'Super Admin'
+              : account.role === 'branch_manager'
+              ? 'Branch Manager'
+              : account.role === 'teacher'
+              ? 'Teacher'
+              : 'Student',
+        });
+        if (delivery.status !== 'sent') {
+          return res.status(502).json({
+            error: delivery.error || 'Unable to send password recovery email via Resend. Please try again shortly.',
+          });
+        }
+
+        maskedEmail = maskEmailAddress(account.email);
+        store.writeAuditLog({
+          actorUid: account.uid,
+          actorRole: account.role,
+          action: 'FORGOT_PASSWORD_OTP_SENT',
+          targetPath: `users/${account.uid}`,
+          branchId: account.branch_id,
+          details: `Sent password recovery Email OTP to ${maskedEmail}.`,
+        });
+      }
+
+      return res.json({
+        sent: true,
+        challengeId,
+        maskedEmail: maskedEmail || undefined,
+        expiresInSeconds: 300,
+        cooldownSeconds: 60,
+        message:
+          'If an active account matches those details, a 6-digit password recovery code has been sent to the registered email address.',
+      });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to send recovery OTP.' });
+    }
+  });
+
+  app.post('/api/auth/forgot-password/verify-otp', async (req, res) => {
+    if (!checkRateLimit(req, res, 'forgot_pwd_verify_otp', 12, 15 * 60 * 1000)) return;
+    try {
+      const { challengeId, phoneNumber, countryCode = '+91', email, identifier, otpCode } = req.body as {
+        challengeId?: string;
+        phoneNumber?: string;
+        countryCode?: string;
+        email?: string;
+        identifier?: string;
+        otpCode?: string;
+      };
+      const rawId = String(phoneNumber || identifier || email || '').trim();
+      if (!challengeId?.trim() || !rawId || !otpCode?.trim()) {
+        return res.status(400).json({ error: 'Challenge ID, mobile number or email, and 6-digit OTP code are required.' });
+      }
+      if (!/^\d{6}$/.test(otpCode.trim())) {
+        return res.status(400).json({ error: 'Enter a valid 6-digit verification code.' });
+      }
+
+      let resolvedKey = rawId.toLowerCase();
+      if (!rawId.includes('@')) {
+        const normalized = normalizePhoneNumber(countryCode, rawId);
+        resolvedKey = normalized.e164;
+      } else {
+        const accByEmail = store.getAccountByEmail(rawId.toLowerCase());
+        if (accByEmail?.phone_e164) resolvedKey = accByEmail.phone_e164;
+      }
+
+      const resetToken = generateResetToken();
+      const result = store.verifyEmailOtpChallenge({
+        challengeId: challengeId.trim(),
+        phoneE164: resolvedKey,
+        allowedPurposes: ['forgot_password'],
+        verifyOtpFn: (id, storedHash) => verifyOtpHash(id, otpCode.trim(), storedHash),
+        verificationToken: resetToken,
+      });
+      if (!result.ok) {
+        return res.status(result.status).json({ error: result.error });
+      }
+
+      return res.json({
+        verified: true,
+        resetToken,
+      });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to verify recovery OTP.' });
+    }
+  });
+
+  app.post('/api/auth/forgot-password/reset', async (req, res) => {
+    if (!ensureHttpsForPasswordAuth(req, res)) return;
+    if (!checkRateLimit(req, res, 'forgot_pwd_reset', 10, 15 * 60 * 1000)) return;
+    try {
+      const { resetToken, phoneNumber, countryCode = '+91', email, identifier, newPassword, confirmPassword } =
+        req.body as {
+          resetToken?: string;
+          phoneNumber?: string;
+          countryCode?: string;
+          email?: string;
+          identifier?: string;
+          newPassword?: string;
+          confirmPassword?: string;
+        };
+
+      const rawId = String(phoneNumber || identifier || email || '').trim();
+      if (!resetToken?.trim() || !rawId || !newPassword) {
+        return res.status(400).json({ error: 'Reset token, account identifier, and new password are required.' });
+      }
+      if (confirmPassword !== undefined && newPassword !== confirmPassword) {
+        return res.status(400).json({ error: 'New password and confirmation must match.' });
+      }
+      const strength = validatePasswordStrength(newPassword);
+      if (!strength.valid) {
+        return res.status(400).json({ error: strength.message });
+      }
+
+      let resolvedKey = rawId.toLowerCase();
+      if (!rawId.includes('@')) {
+        const normalized = normalizePhoneNumber(countryCode, rawId);
+        resolvedKey = normalized.e164;
+      } else {
+        const accByEmail = store.getAccountByEmail(rawId.toLowerCase());
+        if (accByEmail?.phone_e164) resolvedKey = accByEmail.phone_e164;
+      }
+
+      const consumed = store.consumeVerificationToken(resetToken.trim(), resolvedKey, 'forgot_password');
+      if (!consumed) {
+        return res.status(400).json({ error: 'Password recovery token is invalid, expired, or has already been used.' });
+      }
+
+      const account = consumed.target_uid ? store.getAccountByUid(consumed.target_uid) : null;
+      if (
+        !account ||
+        account.account_status !== 'active' ||
+        account.admission_status === 'Inactive' ||
+        account.admission_status === 'Rejected'
+      ) {
+        return res.status(403).json({ error: 'This account is not eligible for password recovery.' });
+      }
+
+      const newHash = await hashPassword(newPassword);
+      const now = store.nowIso();
+
+      store.db
+        .prepare(
+          `UPDATE auth_accounts
+           SET password_hash = ?, password_updated_at = ?, must_change_password = 0,
+               failed_login_attempts = 0, last_failed_login_at = NULL, locked_until = NULL,
+               token_version = token_version + 1, updated_at = ?
+           WHERE uid = ?`
+        )
+        .run(newHash, now, now, account.uid);
+
+      clearSessionCookie(res, req);
+
+      if (account.email) {
+        void sendPasswordChangedSecurityEmail({
+          toEmail: account.email,
+          recipientName: account.full_name,
+          purpose: 'password_reset',
+        });
+      }
+
+      store.writeAuditLog({
+        actorUid: account.uid,
+        actorRole: account.role,
+        action: 'FORGOT_PASSWORD_OTP_RESET',
+        targetPath: `users/${account.uid}`,
+        branchId: account.branch_id,
+        details: 'Password reset completed via Resend Email OTP; all prior sessions revoked.',
+      });
+
+      return res.json({
+        reset: true,
+        sessionsRevoked: true,
+        role: account.role,
+        message: 'Your new password has been saved securely and all prior sessions were logged out. You can now sign in.',
+      });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to reset password.' });
     }
   });
 
@@ -1304,6 +1840,14 @@ export function createServerApp(options?: { dbPath?: string }) {
         branchId: account.branch_id,
         details: 'Password changed by owner; prior sessions revoked.',
       });
+
+      if (account.email) {
+        void sendPasswordChangedSecurityEmail({
+          toEmail: account.email,
+          recipientName: account.full_name,
+          purpose: 'password_change',
+        });
+      }
 
       const updatedAcc = store.getAccountByUid(account.uid)!;
       return res.json({
@@ -1739,11 +2283,12 @@ export function createServerApp(options?: { dbPath?: string }) {
     if (!ensureHttpsForPasswordAuth(req, res)) return;
     if (!checkRateLimit(req, res, 'intl_login', 15, 15 * 60 * 1000)) return;
     try {
-      const { email, phoneNumber, countryCode = '+971', password } = req.body as {
+      const { email, phoneNumber, countryCode = '+971', password, rememberMe } = req.body as {
         email?: string;
         phoneNumber?: string;
         countryCode?: string;
         password?: string;
+        rememberMe?: boolean;
       };
       if (!password) {
         return res.status(400).json({ error: 'Password is required.' });
@@ -1767,8 +2312,16 @@ export function createServerApp(options?: { dbPath?: string }) {
         });
       }
 
-      if (!account || account.role !== 'international_student' || !account.password_hash) {
+      if (!account || account.role !== 'international_student') {
         return res.status(401).json({ error: 'Invalid credentials.' });
+      }
+      if (account.activation_status === 'pending_activation' || !account.password_hash) {
+        return res.status(403).json({
+          error:
+            'Your account is pending first-time activation. Please verify your Gmail OTP via First-Time Account Activation to set your password.',
+          code: 'ACCOUNT_PENDING_ACTIVATION',
+          activationRequired: true,
+        });
       }
 
       const valid = await verifyPassword(password, account.password_hash);
@@ -1803,14 +2356,18 @@ export function createServerApp(options?: { dbPath?: string }) {
       }
 
       const freshAccount = store.getAccountByUid(account.uid)!;
-      const token = signSessionToken({
-        uid: freshAccount.uid,
-        role: freshAccount.role,
-        branchId: freshAccount.branch_id,
-        branchScope: 'none',
-        tokenVersion: freshAccount.token_version,
-      });
-      const csrfToken = setSessionCookie(res, req, token);
+      const ttlSeconds = rememberMe ? 7 * 24 * 3600 : undefined;
+      const token = signSessionToken(
+        {
+          uid: freshAccount.uid,
+          role: freshAccount.role,
+          branchId: freshAccount.branch_id,
+          branchScope: 'none',
+          tokenVersion: freshAccount.token_version,
+        },
+        ttlSeconds
+      );
+      const csrfToken = setSessionCookie(res, req, token, undefined, ttlSeconds);
 
       return res.json({ token, csrfToken, user: sanitizeAccount(freshAccount) });
     } catch (err) {
@@ -2681,10 +3238,15 @@ export function createServerApp(options?: { dbPath?: string }) {
   app.post('/api/admin/students', requireAdminOrManager, async (req: AuthedRequest, res) => {
     try {
       const body = (req.body || {}) as Record<string, unknown>;
-      if ('password' in body || 'initialPassword' in body || 'temporaryPassword' in body) {
+      if (
+        'password' in body ||
+        'initialPassword' in body ||
+        'temporaryPassword' in body ||
+        'issueTemporaryPassword' in body
+      ) {
         return res.status(400).json({
           error:
-            'Administrators cannot choose or supply student passwords. A one-time CSPRNG temporary password requiring immediate change on first sign-in will be generated.',
+            'Administrators cannot create, view, or assign passwords for students. The student sets their own private password during First-Time Account Activation via Gmail OTP.',
         });
       }
 
@@ -2693,6 +3255,7 @@ export function createServerApp(options?: { dbPath?: string }) {
       const emailRaw = body.email ? String(body.email).trim().toLowerCase() : '';
       const phoneRaw = body.phoneNumber ? String(body.phoneNumber).trim() : '';
       const countryCode = String(body.countryCode || '+91');
+      const requestedAdmNo = body.admissionNumber ? String(body.admissionNumber).trim().toUpperCase().slice(0, 48) : '';
       const requestedBranch = toSafeBranch(body.branchId ? String(body.branchId) : req.authCtx!.branchId);
       const branchId = req.authCtx!.role === 'branch_manager' ? req.authCtx!.branchId : requestedBranch;
       const classId = String(body.classId || 'Class 10').trim().slice(0, 40);
@@ -2716,23 +3279,32 @@ export function createServerApp(options?: { dbPath?: string }) {
       if (!fullName) {
         return res.status(400).json({ error: 'Student full name is required.' });
       }
-      if (!emailRaw && !phoneRaw) {
-        return res.status(400).json({ error: 'Provide either a student/parent mobile number or email address.' });
+      if (!phoneRaw || !emailRaw) {
+        return res.status(400).json({
+          error:
+            'Registered mobile number and valid email address are required so the student can activate their account via Gmail OTP and sign in with mobile + password.',
+        });
       }
-      if (emailRaw && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailRaw)) {
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailRaw)) {
         return res.status(400).json({ error: 'Enter a valid email address.' });
       }
-
-      let normalizedPhone: { e164: string; countryCode: string } | null = null;
-      if (phoneRaw) {
-        const norm = normalizePhoneNumber(countryCode, phoneRaw);
-        normalizedPhone = { e164: norm.e164, countryCode: norm.countryCode };
+      if (requestedAdmNo && !/^[A-Z0-9_-]{4,48}$/.test(requestedAdmNo)) {
+        return res.status(400).json({
+          error: 'Admission number must be 4–48 characters (letters, digits, hyphens, or underscores).',
+        });
       }
-      if (emailRaw && store.getAccountByEmail(emailRaw)) {
+
+      const norm = normalizePhoneNumber(countryCode, phoneRaw);
+      const normalizedPhone = { e164: norm.e164, countryCode: norm.countryCode };
+
+      if (store.getAccountByEmail(emailRaw)) {
         return res.status(409).json({ error: 'An account with this email already exists.' });
       }
-      if (normalizedPhone && store.getAccountByPhone(normalizedPhone.e164)) {
+      if (store.getAccountByPhone(normalizedPhone.e164)) {
         return res.status(409).json({ error: 'An account with this mobile number already exists.' });
+      }
+      if (requestedAdmNo && store.isAdmissionNumberTaken(requestedAdmNo)) {
+        return res.status(409).json({ error: 'This admission number is already assigned to another student.' });
       }
 
       let batchCapacityWarning: string | null = null;
@@ -2762,10 +3334,9 @@ export function createServerApp(options?: { dbPath?: string }) {
         dueFee === 0 ? 'Paid' : clampedPaid > 0 ? 'Partial' : 'Unpaid';
 
       const studentId = store.generateStudentId();
+      const admissionNumber = requestedAdmNo || store.generateAdmissionNumber();
       const uid = store.generateId('stu_u');
       const applicationId = store.generateId('app');
-      const ephemeralTempPassword = `Eri!${crypto.randomBytes(4).toString('hex')}9`;
-      const passwordHash = await hashPassword(ephemeralTempPassword);
       const now = store.nowIso();
       const subjectDisplay = subjects.length ? subjects.join(', ').slice(0, 120) : board;
 
@@ -2774,21 +3345,21 @@ export function createServerApp(options?: { dbPath?: string }) {
         store.db
           .prepare(
             `INSERT INTO auth_accounts (
-              uid, student_id, full_name, phone_e164, country_code, email, password_hash,
+              uid, student_id, admission_number, full_name, phone_e164, country_code, email, password_hash,
               role, permissions_json, branch_id, branch_scope, curriculum, class_id, subject, batch_id,
               academic_session, learning_mode, guardian_name, country, registration_method,
-              phone_verified, email_verified, admission_status, account_status, token_version,
-              must_change_password, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'student', ?, ?, 'none', ?, ?, ?, ?, ?, ?, ?, ?, 'admin_manual_onboarding', ?, ?, 'Admitted', 'active', 1, 1, ?, ?)`
+              phone_verified, email_verified, admission_status, account_status, activation_status, activated_at,
+              token_version, must_change_password, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'student', ?, ?, 'none', ?, ?, ?, ?, ?, ?, ?, ?, 'admin_preregistered', 1, 0, 'Admitted', 'active', 'pending_activation', NULL, 1, 0, ?, ?)`
           )
           .run(
             uid,
             studentId,
+            admissionNumber,
             fullName.slice(0, 120),
-            normalizedPhone?.e164 ?? null,
-            normalizedPhone?.countryCode ?? countryCode,
-            emailRaw || null,
-            passwordHash,
+            normalizedPhone.e164,
+            normalizedPhone.countryCode,
+            emailRaw,
             JSON.stringify(getDefaultPermissionsForRole('student')),
             branchId,
             curriculum,
@@ -2799,8 +3370,6 @@ export function createServerApp(options?: { dbPath?: string }) {
             branchId === 'online-global' ? 'Online / International' : 'Offline Classroom',
             guardianName,
             country,
-            normalizedPhone ? 1 : 0,
-            emailRaw ? 1 : 0,
             now,
             now
           );
@@ -2808,21 +3377,22 @@ export function createServerApp(options?: { dbPath?: string }) {
         store.db
           .prepare(
             `INSERT INTO students (
-              student_id, uid, roll_no, full_name, phone_e164, country_code, email, guardian_name,
+              student_id, admission_number, uid, roll_no, full_name, phone_e164, country_code, email, guardian_name,
               class_id, subject, board, district, state, city, country, subjects_json,
               fee_plan_id, discount_amount, discount_reason, branch_id, batch_id, academic_session, curriculum,
-              registration_method, phone_verified, email_verified, admission_status, account_status,
+              registration_method, phone_verified, email_verified, admission_status, account_status, activation_status, activated_at,
               fee_status, fee_amount, fee_paid, fee_due, archived, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'admin_manual_onboarding', ?, ?, 'Admitted', 'active', ?, ?, ?, ?, 0, ?, ?)`
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'admin_preregistered', 1, 0, 'Admitted', 'active', 'pending_activation', NULL, ?, ?, ?, ?, 0, ?, ?)`
           )
           .run(
             studentId,
+            admissionNumber,
             uid,
-            studentId,
+            admissionNumber,
             fullName.slice(0, 120),
-            normalizedPhone?.e164 ?? null,
-            normalizedPhone?.countryCode ?? countryCode,
-            emailRaw || null,
+            normalizedPhone.e164,
+            normalizedPhone.countryCode,
+            emailRaw,
             guardianName,
             classId,
             subjectDisplay,
@@ -2839,8 +3409,6 @@ export function createServerApp(options?: { dbPath?: string }) {
             batchId,
             academicSession,
             curriculum,
-            normalizedPhone ? 1 : 0,
-            emailRaw ? 1 : 0,
             feeStatus,
             netFee,
             clampedPaid,
@@ -2856,16 +3424,16 @@ export function createServerApp(options?: { dbPath?: string }) {
               class_id, subject, board, district, state, city, country, subjects_json,
               branch_id, batch_id, academic_session, learning_mode, registration_method,
               phone_verified, email_verified, admission_status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'admin_manual_onboarding', ?, ?, 'Admitted', ?, ?)`
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'admin_preregistered', 1, 0, 'Admitted', ?, ?)`
           )
           .run(
             applicationId,
             studentId,
             uid,
             fullName.slice(0, 120),
-            normalizedPhone?.e164 ?? null,
-            normalizedPhone?.countryCode ?? countryCode,
-            emailRaw || null,
+            normalizedPhone.e164,
+            normalizedPhone.countryCode,
+            emailRaw,
             guardianName,
             classId,
             subjectDisplay,
@@ -2879,8 +3447,6 @@ export function createServerApp(options?: { dbPath?: string }) {
             batchId,
             academicSession,
             branchId === 'online-global' ? 'Online / International' : 'Offline Classroom',
-            normalizedPhone ? 1 : 0,
-            emailRaw ? 1 : 0,
             now,
             now
           );
@@ -2927,20 +3493,20 @@ export function createServerApp(options?: { dbPath?: string }) {
       store.writeAuditLog({
         actorUid: req.authCtx!.uid,
         actorRole: req.authCtx!.role,
-        action: 'STUDENT_MANUALLY_ONBOARDED',
+        action: 'STUDENT_PREREGISTERED',
         targetPath: `students/${studentId}`,
         branchId,
-        details: `Onboarded ${fullName.slice(0, 80)} (${classId} / ${batchId}) with mustChangePassword=1.`,
+        details: `Pre-registered ${fullName.slice(0, 80)} (${admissionNumber}, pending_activation).`,
       });
 
       const createdStudent = store.db.prepare('SELECT * FROM students WHERE student_id = ?').get(studentId);
       return res.status(201).json({
         created: true,
         studentId,
+        admissionNumber,
         uid,
         student: createdStudent,
-        temporaryPassword: ephemeralTempPassword,
-        mustChangePassword: true,
+        activationStatus: 'pending_activation',
         batchCapacityWarning,
       });
     } catch (err) {
@@ -3878,10 +4444,15 @@ export function createServerApp(options?: { dbPath?: string }) {
   app.post('/api/admin/teachers', requireAdminOrManager, (req: AuthedRequest, res) => {
     try {
       const body = (req.body || {}) as Record<string, unknown>;
-      if ('password' in body || 'initialPassword' in body || 'temporaryPassword' in body) {
+      if (
+        'password' in body ||
+        'initialPassword' in body ||
+        'temporaryPassword' in body ||
+        'issueTemporaryPassword' in body
+      ) {
         return res.status(400).json({
           error:
-            'Administrators cannot view, choose, or assign passwords for teachers. An encrypted one-time onboarding link will be issued so the teacher sets their own password.',
+            'Administrators cannot view, choose, or assign passwords for teachers. The teacher sets their own private password during First-Time Account Activation via Gmail OTP.',
         });
       }
 
@@ -3899,23 +4470,23 @@ export function createServerApp(options?: { dbPath?: string }) {
       if (!fullName) {
         return res.status(400).json({ error: 'Faculty full name is required.' });
       }
-      if (!emailRaw && !phoneRaw) {
-        return res.status(400).json({ error: 'Provide either a faculty email address or mobile number.' });
+      if (!phoneRaw || !emailRaw) {
+        return res.status(400).json({
+          error:
+            'Faculty mobile number and valid email address are required for First-Time Account Activation via Gmail OTP.',
+        });
       }
-      if (emailRaw && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailRaw)) {
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailRaw)) {
         return res.status(400).json({ error: 'Enter a valid faculty email address.' });
       }
 
-      let normalizedPhone: { e164: string; countryCode: string } | null = null;
-      if (phoneRaw) {
-        const norm = normalizePhoneNumber(countryCode, phoneRaw);
-        normalizedPhone = { e164: norm.e164, countryCode: norm.countryCode };
-      }
+      const norm = normalizePhoneNumber(countryCode, phoneRaw);
+      const normalizedPhone = { e164: norm.e164, countryCode: norm.countryCode };
 
-      if (emailRaw && store.getAccountByEmail(emailRaw)) {
+      if (store.getAccountByEmail(emailRaw)) {
         return res.status(409).json({ error: 'An account with this email address already exists.' });
       }
-      if (normalizedPhone && store.getAccountByPhone(normalizedPhone.e164)) {
+      if (store.getAccountByPhone(normalizedPhone.e164)) {
         return res.status(409).json({ error: 'An account with this mobile number already exists.' });
       }
 
@@ -3927,59 +4498,37 @@ export function createServerApp(options?: { dbPath?: string }) {
 
       const uid = store.generateId('tch_u');
       const now = store.nowIso();
-      const onboardingToken = generateResetToken();
-      const tokenHash = sha256Hex(onboardingToken);
-      const expiresAt = Date.now() + 24 * 60 * 60 * 1000;
 
-      store.db.exec('BEGIN');
-      try {
-        store.db
-          .prepare(
-            `INSERT INTO auth_accounts (
-              uid, student_id, full_name, phone_e164, country_code, email, password_hash,
-              role, permissions_json, branch_id, branch_scope, curriculum, subject,
-              registration_method, phone_verified, email_verified, admission_status, account_status, token_version, created_at, updated_at
-            ) VALUES (?, NULL, ?, ?, ?, ?, NULL, 'teacher', ?, ?, ?, 'cbse', ?, 'admin_invited_teacher', ?, ?, 'Admitted', 'active', 1, ?, ?)`
-          )
-          .run(
-            uid,
-            fullName.slice(0, 120),
-            normalizedPhone?.e164 ?? null,
-            normalizedPhone?.countryCode ?? countryCode,
-            emailRaw || null,
-            JSON.stringify(finalPerms),
-            branchId,
-            requestedScope,
-            subject,
-            normalizedPhone ? 1 : 0,
-            emailRaw ? 1 : 0,
-            now,
-            now
-          );
-
-        store.createPasswordResetRequest({
-          targetUid: uid,
-          requestedRole: 'teacher',
-          identifierSubmitted: emailRaw || normalizedPhone!.e164,
-          verificationNote: 'Admin teacher account onboarding',
-          status: 'token_issued',
-          tokenHash,
-          tokenExpiresAt: expiresAt,
-          approvedByUid: req.authCtx!.uid,
-        });
-        store.db.exec('COMMIT');
-      } catch (txErr) {
-        store.db.exec('ROLLBACK');
-        throw txErr;
-      }
+      store.db
+        .prepare(
+          `INSERT INTO auth_accounts (
+            uid, student_id, full_name, phone_e164, country_code, email, password_hash,
+            role, permissions_json, branch_id, branch_scope, curriculum, subject,
+            registration_method, phone_verified, email_verified, admission_status, account_status,
+            activation_status, activated_at, token_version, must_change_password, created_at, updated_at
+          ) VALUES (?, NULL, ?, ?, ?, ?, NULL, 'teacher', ?, ?, ?, 'cbse', ?, 'admin_preregistered_teacher', 1, 0, 'Admitted', 'active', 'pending_activation', NULL, 1, 0, ?, ?)`
+        )
+        .run(
+          uid,
+          fullName.slice(0, 120),
+          normalizedPhone.e164,
+          normalizedPhone.countryCode,
+          emailRaw,
+          JSON.stringify(finalPerms),
+          branchId,
+          requestedScope,
+          subject,
+          now,
+          now
+        );
 
       store.writeAuditLog({
         actorUid: req.authCtx!.uid,
         actorRole: req.authCtx!.role,
-        action: 'TEACHER_ACCOUNT_CREATED',
+        action: 'TEACHER_PREREGISTERED',
         targetPath: `teachers/${uid}`,
         branchId,
-        details: `Created teacher ${fullName.slice(0, 80)} with passwordless onboarding link.`,
+        details: `Pre-registered teacher ${fullName.slice(0, 80)} (pending_activation via Email OTP).`,
       });
 
       const createdAcc = store.getAccountByUid(uid)!;
@@ -3990,9 +4539,7 @@ export function createServerApp(options?: { dbPath?: string }) {
           hasPasswordSet: false,
           passwordUpdatedAt: null,
         },
-        onboardingToken,
-        onboardingPath: `/#/login?resetToken=${encodeURIComponent(onboardingToken)}`,
-        expiresAt,
+        activationStatus: 'pending_activation',
       });
     } catch (err) {
       return res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to create teacher account.' });
@@ -4172,10 +4719,15 @@ export function createServerApp(options?: { dbPath?: string }) {
   app.post('/api/admin/staff', requireAdmin, async (req: AuthedRequest, res) => {
     try {
       const body = (req.body || {}) as Record<string, unknown>;
-      if ('password' in body || 'initialPassword' in body || 'temporaryPassword' in body) {
+      if (
+        'password' in body ||
+        'initialPassword' in body ||
+        'temporaryPassword' in body ||
+        'issueTemporaryPassword' in body
+      ) {
         return res.status(400).json({
           error:
-            'Administrators cannot choose or supply passwords for staff. Choose server-generated temporary onboarding or a passwordless one-time setup link.',
+            'Administrators cannot choose, generate, or assign passwords for staff. Staff members create their own private password during First-Time Account Activation via Gmail OTP.',
         });
       }
       const roleRaw = String(body.role || 'branch_manager').trim();
@@ -4186,23 +4738,26 @@ export function createServerApp(options?: { dbPath?: string }) {
       const countryCode = String(body.countryCode || '+91');
       const subject = String(body.subject || (targetRole === 'branch_manager' ? 'Branch Administration' : 'Science')).slice(0, 100);
       const branchId = toSafeBranch(body.branchId ? String(body.branchId) : 'sobhan');
-      const issueTempPassword = Boolean(body.issueTemporaryPassword);
 
       if (!fullName) {
         return res.status(400).json({ error: 'Staff full name is required.' });
       }
-      if (!emailRaw && !phoneRaw) {
-        return res.status(400).json({ error: 'Provide either a staff email address or mobile number.' });
+      if (!phoneRaw || !emailRaw) {
+        return res.status(400).json({
+          error:
+            'Staff mobile number and valid email address are required so they can activate their account via Gmail OTP and sign in with mobile + password.',
+        });
       }
-      let normalizedPhone: { e164: string; countryCode: string } | null = null;
-      if (phoneRaw) {
-        const norm = normalizePhoneNumber(countryCode, phoneRaw);
-        normalizedPhone = { e164: norm.e164, countryCode: norm.countryCode };
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailRaw)) {
+        return res.status(400).json({ error: 'Enter a valid email address.' });
       }
-      if (emailRaw && store.getAccountByEmail(emailRaw)) {
+      const norm = normalizePhoneNumber(countryCode, phoneRaw);
+      const normalizedPhone = { e164: norm.e164, countryCode: norm.countryCode };
+
+      if (store.getAccountByEmail(emailRaw)) {
         return res.status(409).json({ error: 'An account with this email already exists.' });
       }
-      if (normalizedPhone && store.getAccountByPhone(normalizedPhone.e164)) {
+      if (store.getAccountByPhone(normalizedPhone.e164)) {
         return res.status(409).json({ error: 'An account with this mobile number already exists.' });
       }
 
@@ -4215,75 +4770,38 @@ export function createServerApp(options?: { dbPath?: string }) {
 
       const uid = store.generateId(targetRole === 'branch_manager' ? 'mgr_u' : 'tch_u');
       const now = store.nowIso();
-      let ephemeralTempPassword: string | undefined;
-      let passwordHash: string | null = null;
-      let mustChangePassword = 0;
 
-      if (issueTempPassword) {
-        ephemeralTempPassword = `Eri!${crypto.randomBytes(4).toString('hex')}9`;
-        passwordHash = await hashPassword(ephemeralTempPassword);
-        mustChangePassword = 1;
-      }
-
-      const onboardingToken = generateResetToken();
-      const tokenHash = sha256Hex(onboardingToken);
-      const expiresAt = Date.now() + 24 * 60 * 60 * 1000;
-
-      store.db.exec('BEGIN');
-      try {
-        store.db
-          .prepare(
-            `INSERT INTO auth_accounts (
-              uid, student_id, full_name, phone_e164, country_code, email, password_hash,
-              role, permissions_json, branch_id, branch_scope, curriculum, subject,
-              registration_method, phone_verified, email_verified, admission_status, account_status,
-              token_version, must_change_password, created_at, updated_at
-            ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'cbse', ?, 'admin_invited_staff', ?, ?, 'Admitted', 'active', 1, ?, ?, ?)`
-          )
-          .run(
-            uid,
-            fullName.slice(0, 120),
-            normalizedPhone?.e164 ?? null,
-            normalizedPhone?.countryCode ?? countryCode,
-            emailRaw || null,
-            passwordHash,
-            targetRole,
-            JSON.stringify(finalPerms),
-            branchId,
-            branchId,
-            subject,
-            normalizedPhone ? 1 : 0,
-            emailRaw ? 1 : 0,
-            mustChangePassword,
-            now,
-            now
-          );
-
-        if (!issueTempPassword) {
-          store.createPasswordResetRequest({
-            targetUid: uid,
-            requestedRole: targetRole,
-            identifierSubmitted: emailRaw || normalizedPhone!.e164,
-            verificationNote: `Admin ${targetRole} onboarding`,
-            status: 'token_issued',
-            tokenHash,
-            tokenExpiresAt: expiresAt,
-            approvedByUid: req.authCtx!.uid,
-          });
-        }
-        store.db.exec('COMMIT');
-      } catch (txErr) {
-        store.db.exec('ROLLBACK');
-        throw txErr;
-      }
+      store.db
+        .prepare(
+          `INSERT INTO auth_accounts (
+            uid, student_id, full_name, phone_e164, country_code, email, password_hash,
+            role, permissions_json, branch_id, branch_scope, curriculum, subject,
+            registration_method, phone_verified, email_verified, admission_status, account_status,
+            activation_status, activated_at, token_version, must_change_password, created_at, updated_at
+          ) VALUES (?, NULL, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'cbse', ?, 'admin_preregistered_staff', 1, 0, 'Admitted', 'active', 'pending_activation', NULL, 1, 0, ?, ?)`
+        )
+        .run(
+          uid,
+          fullName.slice(0, 120),
+          normalizedPhone.e164,
+          normalizedPhone.countryCode,
+          emailRaw,
+          targetRole,
+          JSON.stringify(finalPerms),
+          branchId,
+          branchId,
+          subject,
+          now,
+          now
+        );
 
       store.writeAuditLog({
         actorUid: req.authCtx!.uid,
         actorRole: req.authCtx!.role,
-        action: 'STAFF_ACCOUNT_CREATED',
+        action: 'STAFF_PREREGISTERED',
         targetPath: `staff/${uid}`,
         branchId,
-        details: `Created ${targetRole} scoped to ${branchId}.`,
+        details: `Pre-registered ${targetRole} scoped to ${branchId} (pending_activation).`,
       });
 
       const createdAcc = store.getAccountByUid(uid)!;
@@ -4291,16 +4809,10 @@ export function createServerApp(options?: { dbPath?: string }) {
         created: true,
         staff: {
           ...sanitizeAccount(createdAcc),
-          hasPasswordSet: Boolean(createdAcc.password_hash),
-          passwordUpdatedAt: createdAcc.password_updated_at || null,
+          hasPasswordSet: false,
+          passwordUpdatedAt: null,
         },
-        ...(issueTempPassword
-          ? { temporaryPassword: ephemeralTempPassword }
-          : {
-              onboardingToken,
-              onboardingPath: `/#/login?resetToken=${encodeURIComponent(onboardingToken)}`,
-              expiresAt,
-            }),
+        activationStatus: 'pending_activation',
       });
     } catch (err) {
       return res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to create staff account.' });

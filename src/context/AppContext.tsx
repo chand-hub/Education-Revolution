@@ -343,6 +343,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return {
             id: String(row.student_id || ''),
             uid: row.uid ? String(row.uid) : undefined,
+            admissionNumber: row.admission_number ? String(row.admission_number) : null,
             rollNo: String(row.roll_no || row.student_id || ''),
             name: String(row.full_name || ''),
             classLevel: String(row.class_id || 'Class 12'),
@@ -358,6 +359,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 : 'pending_review',
             admissionStatus: status,
             accountStatus: row.account_status === 'suspended' ? 'suspended' : 'active',
+            activationStatus:
+              row.activation_status === 'pending_activation'
+                ? 'pending_activation'
+                : row.activation_status === 'suspended'
+                ? 'suspended'
+                : 'active',
+            activatedAt: row.activated_at ? String(row.activated_at) : null,
             academicSession: String(row.academic_session || '2026-27'),
             subject: row.subject ? String(row.subject) : undefined,
             board: row.board ? String(row.board) : undefined,
